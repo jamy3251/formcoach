@@ -96,6 +96,44 @@ export interface VideoAnalysis {
   analysisProgress: number;
 }
 
+export interface ProgramExercise {
+  name: string;
+  nameKo: string;
+  sets: string;
+  reps: string;
+  rest: string;
+  note?: string;
+  equipmentType: 'machine' | 'barbell' | 'dumbbell' | 'cable' | 'bodyweight' | 'cardio';
+}
+
+export interface ProgramDay {
+  dayLabel: string;
+  title: string;
+  focus: string;
+  exercises: ProgramExercise[];
+}
+
+export interface WorkoutProgram {
+  id: string;
+  name: string;
+  nameKo: string;
+  level: 'beginner' | 'intermediate' | 'advanced';
+  levelKo: string;
+  splitType: number;
+  description: string;
+  daysPerWeek: string;
+  tip?: string;
+  days: ProgramDay[];
+  machinePercent: number;
+}
+
+export interface ActiveProgram {
+  programId: string;
+  startedAt: string;
+  currentWeek: number;
+  completedDays: string[];
+}
+
 export interface UserProfile {
   name: string;
   fitnessLevel: 'beginner' | 'intermediate' | 'advanced';
@@ -115,6 +153,10 @@ interface FitnessContextValue {
   addSession: (s: WorkoutSession) => void;
   getSession: (id: string) => WorkoutSession | undefined;
   exercises: ExerciseTemplate[];
+  programs: WorkoutProgram[];
+  activeProgram: ActiveProgram | null;
+  setActiveProgram: (p: ActiveProgram | null) => void;
+  completeDay: (dayLabel: string) => void;
   isLoading: boolean;
   streak: number;
   weeklyStats: { totalWorkouts: number; avgFormScore: number; totalReps: number; romChange: number; symmetryChange: number };
@@ -126,6 +168,8 @@ interface FitnessContextValue {
 }
 
 const FitnessContext = createContext<FitnessContextValue | null>(null);
+
+import { PROGRAMS } from '@/constants/programs';
 
 const EXERCISES: ExerciseTemplate[] = [
   {
@@ -310,6 +354,7 @@ export function FitnessProvider({ children }: { children: ReactNode }) {
   const [profile, setProfileState] = useState<UserProfile | null>(null);
   const [sessions, setSessions] = useState<WorkoutSession[]>([]);
   const [videoAnalyses, setVideoAnalyses] = useState<VideoAnalysis[]>([]);
+  const [activeProgram, setActiveProgramState] = useState<ActiveProgram | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
@@ -318,14 +363,16 @@ export function FitnessProvider({ children }: { children: ReactNode }) {
 
   const loadData = async () => {
     try {
-      const [profileStr, sessionsStr, analysesStr] = await Promise.all([
+      const [profileStr, sessionsStr, analysesStr, programStr] = await Promise.all([
         AsyncStorage.getItem('fc_profile'),
         AsyncStorage.getItem('fc_sessions'),
         AsyncStorage.getItem('fc_video_analyses'),
+        AsyncStorage.getItem('fc_active_program'),
       ]);
       if (profileStr) setProfileState(JSON.parse(profileStr));
       if (sessionsStr) setSessions(JSON.parse(sessionsStr));
       if (analysesStr) setVideoAnalyses(JSON.parse(analysesStr));
+      if (programStr) setActiveProgramState(JSON.parse(programStr));
     } catch (e) {
       console.error('Failed to load data:', e);
     } finally {
@@ -369,6 +416,26 @@ export function FitnessProvider({ children }: { children: ReactNode }) {
   const getVideoAnalysis = useCallback((id: string) => {
     return videoAnalyses.find(a => a.id === id);
   }, [videoAnalyses]);
+
+  const setActiveProgram = useCallback(async (p: ActiveProgram | null) => {
+    setActiveProgramState(p);
+    if (p) {
+      await AsyncStorage.setItem('fc_active_program', JSON.stringify(p));
+    } else {
+      await AsyncStorage.removeItem('fc_active_program');
+    }
+  }, []);
+
+  const completeDay = useCallback(async (dayLabel: string) => {
+    setActiveProgramState(prev => {
+      if (!prev) return prev;
+      const key = `${prev.currentWeek}_${dayLabel}`;
+      if (prev.completedDays.includes(key)) return prev;
+      const updated = { ...prev, completedDays: [...prev.completedDays, key] };
+      AsyncStorage.setItem('fc_active_program', JSON.stringify(updated));
+      return updated;
+    });
+  }, []);
 
   const hasOnboarded = useMemo(() => {
     return profile?.onboardingComplete === true;
@@ -440,6 +507,10 @@ export function FitnessProvider({ children }: { children: ReactNode }) {
     addSession,
     getSession,
     exercises: EXERCISES,
+    programs: PROGRAMS,
+    activeProgram,
+    setActiveProgram,
+    completeDay,
     isLoading,
     streak,
     weeklyStats,
@@ -448,7 +519,7 @@ export function FitnessProvider({ children }: { children: ReactNode }) {
     addVideoAnalysis,
     updateVideoAnalysis,
     getVideoAnalysis,
-  }), [profile, setProfile, sessions, addSession, getSession, isLoading, streak, weeklyStats, hasOnboarded, videoAnalyses, addVideoAnalysis, updateVideoAnalysis, getVideoAnalysis]);
+  }), [profile, setProfile, sessions, addSession, getSession, isLoading, streak, weeklyStats, hasOnboarded, videoAnalyses, addVideoAnalysis, updateVideoAnalysis, getVideoAnalysis, activeProgram, setActiveProgram, completeDay]);
 
   return (
     <FitnessContext.Provider value={value}>
