@@ -260,8 +260,24 @@ export default function WorkoutsScreen() {
               </Animated.View>
             )}
 
+            <Animated.View entering={FadeInDown.delay(160).duration(400)}>
+              <Pressable
+                onPress={() => router.push('/create-program')}
+                style={({ pressed }) => [styles.createProgramBtn, pressed && { opacity: 0.8, transform: [{ scale: 0.98 }] }]}
+              >
+                <View style={styles.createProgramIcon}>
+                  <Ionicons name="add" size={22} color={Colors.primary} />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.createProgramTitle}>나만의 프로그램 만들기</Text>
+                  <Text style={styles.createProgramDesc}>원하는 운동으로 세트를 구성하세요</Text>
+                </View>
+                <MaterialIcons name="chevron-right" size={22} color={Colors.textTertiary} />
+              </Pressable>
+            </Animated.View>
+
             {recommendedPrograms.map((prog, i) => (
-              <Animated.View key={prog.id} entering={FadeInDown.delay(180 + i * 60).duration(400)}>
+              <Animated.View key={prog.id} entering={FadeInDown.delay(220 + i * 60).duration(400)}>
                 <ProgramCard
                   program={prog}
                   isActive={activeProgram?.programId === prog.id}
@@ -464,4 +480,15 @@ const styles = StyleSheet.create({
   },
   scheduleDayRest: { fontSize: 11, color: Colors.textTertiary },
   scheduleNote: { fontSize: 11, color: Colors.textTertiary, textAlign: 'center' },
+  createProgramBtn: {
+    flexDirection: 'row', alignItems: 'center', gap: 12,
+    backgroundColor: Colors.bgCard, borderRadius: 14, padding: 14, marginBottom: 14,
+    borderWidth: 1.5, borderColor: `${Colors.primary}30`, borderStyle: 'dashed',
+  },
+  createProgramIcon: {
+    width: 40, height: 40, borderRadius: 12, backgroundColor: `${Colors.primary}15`,
+    alignItems: 'center', justifyContent: 'center',
+  },
+  createProgramTitle: { fontSize: 15, fontWeight: '700' as const, color: Colors.textPrimary },
+  createProgramDesc: { fontSize: 12, color: Colors.textTertiary, marginTop: 2 },
 });

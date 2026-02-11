@@ -157,6 +157,8 @@ interface FitnessContextValue {
   activeProgram: ActiveProgram | null;
   setActiveProgram: (p: ActiveProgram | null) => void;
   completeDay: (dayLabel: string) => void;
+  addCustomProgram: (p: WorkoutProgram) => void;
+  deleteCustomProgram: (id: string) => void;
   isLoading: boolean;
   streak: number;
   weeklyStats: { totalWorkouts: number; avgFormScore: number; totalReps: number; romChange: number; symmetryChange: number };
@@ -355,6 +357,7 @@ export function FitnessProvider({ children }: { children: ReactNode }) {
   const [sessions, setSessions] = useState<WorkoutSession[]>([]);
   const [videoAnalyses, setVideoAnalyses] = useState<VideoAnalysis[]>([]);
   const [activeProgram, setActiveProgramState] = useState<ActiveProgram | null>(null);
+  const [customPrograms, setCustomPrograms] = useState<WorkoutProgram[]>([]);
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
@@ -363,16 +366,18 @@ export function FitnessProvider({ children }: { children: ReactNode }) {
 
   const loadData = async () => {
     try {
-      const [profileStr, sessionsStr, analysesStr, programStr] = await Promise.all([
+      const [profileStr, sessionsStr, analysesStr, programStr, customProgramsStr] = await Promise.all([
         AsyncStorage.getItem('fc_profile'),
         AsyncStorage.getItem('fc_sessions'),
         AsyncStorage.getItem('fc_video_analyses'),
         AsyncStorage.getItem('fc_active_program'),
+        AsyncStorage.getItem('fc_custom_programs'),
       ]);
       if (profileStr) setProfileState(JSON.parse(profileStr));
       if (sessionsStr) setSessions(JSON.parse(sessionsStr));
       if (analysesStr) setVideoAnalyses(JSON.parse(analysesStr));
       if (programStr) setActiveProgramState(JSON.parse(programStr));
+      if (customProgramsStr) setCustomPrograms(JSON.parse(customProgramsStr));
     } catch (e) {
       console.error('Failed to load data:', e);
     } finally {
@@ -416,6 +421,24 @@ export function FitnessProvider({ children }: { children: ReactNode }) {
   const getVideoAnalysis = useCallback((id: string) => {
     return videoAnalyses.find(a => a.id === id);
   }, [videoAnalyses]);
+
+  const addCustomProgram = useCallback(async (p: WorkoutProgram) => {
+    setCustomPrograms(prev => {
+      const updated = [...prev, p];
+      AsyncStorage.setItem('fc_custom_programs', JSON.stringify(updated));
+      return updated;
+    });
+  }, []);
+
+  const deleteCustomProgram = useCallback(async (id: string) => {
+    setCustomPrograms(prev => {
+      const updated = prev.filter(p => p.id !== id);
+      AsyncStorage.setItem('fc_custom_programs', JSON.stringify(updated));
+      return updated;
+    });
+  }, []);
+
+  const allPrograms = useMemo(() => [...PROGRAMS, ...customPrograms], [customPrograms]);
 
   const setActiveProgram = useCallback(async (p: ActiveProgram | null) => {
     setActiveProgramState(p);
@@ -507,10 +530,12 @@ export function FitnessProvider({ children }: { children: ReactNode }) {
     addSession,
     getSession,
     exercises: EXERCISES,
-    programs: PROGRAMS,
+    programs: allPrograms,
     activeProgram,
     setActiveProgram,
     completeDay,
+    addCustomProgram,
+    deleteCustomProgram,
     isLoading,
     streak,
     weeklyStats,
@@ -519,7 +544,7 @@ export function FitnessProvider({ children }: { children: ReactNode }) {
     addVideoAnalysis,
     updateVideoAnalysis,
     getVideoAnalysis,
-  }), [profile, setProfile, sessions, addSession, getSession, isLoading, streak, weeklyStats, hasOnboarded, videoAnalyses, addVideoAnalysis, updateVideoAnalysis, getVideoAnalysis, activeProgram, setActiveProgram, completeDay]);
+  }), [profile, setProfile, sessions, addSession, getSession, isLoading, streak, weeklyStats, hasOnboarded, videoAnalyses, addVideoAnalysis, updateVideoAnalysis, getVideoAnalysis, activeProgram, setActiveProgram, completeDay, allPrograms, addCustomProgram, deleteCustomProgram]);
 
   return (
     <FitnessContext.Provider value={value}>

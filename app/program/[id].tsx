@@ -146,7 +146,7 @@ function DayCard({ day, isActive, isCompleted, onStartSession, programId, index 
 export default function ProgramDetailScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const insets = useSafeAreaInsets();
-  const { programs, activeProgram, setActiveProgram, completeDay, profile } = useFitness();
+  const { programs, activeProgram, setActiveProgram, completeDay, profile, deleteCustomProgram } = useFitness();
   const program = programs.find(p => p.id === id);
   const webTopInset = Platform.OS === 'web' ? 67 : 0;
   const topPad = Math.max(insets.top, webTopInset);
@@ -203,6 +203,18 @@ export default function ProgramDetailScreen() {
         <Pressable onPress={() => router.back()} style={styles.backBtn}>
           <Ionicons name="chevron-back" size={24} color={Colors.textPrimary} />
         </Pressable>
+        {program.id.startsWith('custom_') && (
+          <Pressable
+            onPress={() => {
+              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+              deleteCustomProgram(program.id);
+              router.back();
+            }}
+            style={styles.deleteBtn}
+          >
+            <Ionicons name="trash-outline" size={20} color={Colors.secondary} />
+          </Pressable>
+        )}
       </View>
 
       <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollContent}>
@@ -335,9 +347,13 @@ export default function ProgramDetailScreen() {
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: Colors.bg },
-  headerBar: { paddingHorizontal: 16, paddingVertical: 8 },
+  headerBar: { paddingHorizontal: 16, paddingVertical: 8, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
   backBtn: {
     width: 40, height: 40, borderRadius: 20, backgroundColor: Colors.bgCard,
+    alignItems: 'center', justifyContent: 'center',
+  },
+  deleteBtn: {
+    width: 40, height: 40, borderRadius: 20, backgroundColor: `${Colors.secondary}15`,
     alignItems: 'center', justifyContent: 'center',
   },
   scrollContent: { paddingHorizontal: 20 },
