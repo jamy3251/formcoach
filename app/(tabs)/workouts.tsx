@@ -471,8 +471,8 @@ const styles = StyleSheet.create({
     borderWidth: 1, borderColor: Colors.border,
   },
   scheduleTitle: { fontSize: 14, fontWeight: '700' as const, color: Colors.textPrimary, marginBottom: 12 },
-  scheduleRow: { flexDirection: 'row', justifyContent: 'space-between', marginBottom: 10 },
-  scheduleDay: { alignItems: 'center', gap: 4 },
+  scheduleRow: { flexDirection: 'row', justifyContent: 'space-evenly', marginBottom: 10 },
+  scheduleDay: { alignItems: 'center', gap: 4, flex: 1, minWidth: 0 },
   scheduleDayLabel: { fontSize: 11, color: Colors.textTertiary, fontWeight: '600' as const },
   scheduleDayValue: {
     fontSize: 13, fontWeight: '700' as const, color: Colors.primary,
