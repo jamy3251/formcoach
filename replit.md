@@ -6,10 +6,11 @@ FormCoach is a fitness form coaching mobile application built with Expo (React N
 
 Key features:
 - **Onboarding flow**: Collects user goals, fitness level, and health concerns
-- **Body calibration**: Multi-step process to measure user proportions (height, arm span, squat depth, shoulder flexion)
+- **Body calibration**: 1-minute 5-step calibration with simulated pose detection (skeleton overlay, countdown timers, progressive measurement display, joint detection visualization)
 - **Exercise library**: Categorized exercises (upper body, lower body, full body) with detailed form guidance
 - **Live workout sessions**: Real-time form scoring, rep counting, tempo tracking, and cue feedback
 - **Post-session reports**: Detailed analysis with form scores, ROM percentages, symmetry scores, and muscle activation data
+- **Video Analysis Lab (기록실)**: Record/upload workout videos for AI form analysis with exercise-specific error detection, muscle activation estimates, tempo analysis, and improvement suggestions
 - **Progress history**: Track sessions over time with trends and weekly stats
 
 ## User Preferences
@@ -21,8 +22,8 @@ Preferred communication style: Simple, everyday language.
 ### Frontend (Expo / React Native)
 
 - **Framework**: Expo SDK 54 with expo-router v6 for file-based routing
-- **Navigation**: Tab-based layout with 4 tabs (Home, Workouts, History, Profile) plus modal screens for onboarding, calibration, workout sessions, and reports
-- **State Management**: React Context (`FitnessContext`) for all fitness data (profile, sessions, exercises, calibration) with AsyncStorage for persistence
+- **Navigation**: Tab-based layout with 5 tabs (Home, Workouts, Analysis Lab, History, Profile) plus modal screens for onboarding, calibration, workout sessions, and reports
+- **State Management**: React Context (`FitnessContext`) for all fitness data (profile, sessions, exercises, calibration, video analyses) with AsyncStorage for persistence
 - **Server Communication**: TanStack React Query with a custom `apiRequest` helper that resolves the API URL from `EXPO_PUBLIC_DOMAIN` environment variable
 - **Styling**: Dark theme throughout using a centralized color system (`constants/colors.ts`), no external CSS framework
 - **Animations**: react-native-reanimated for transitions, feedback banners, and UI polish
@@ -76,11 +77,13 @@ app/
     _layout.tsx        — Tab navigator layout
     index.tsx          — Home tab
     workouts.tsx       — Exercise library tab
+    analysis.tsx       — Video analysis lab (기록실)
     history.tsx        — Session history tab
     profile.tsx        — User profile tab
   workout/[id].tsx     — Exercise detail screen
   session/[id].tsx     — Active workout session
   report/[id].tsx      — Post-workout report
+  analysis-detail/[id].tsx — Video analysis detail view
 ```
 
 ## External Dependencies
