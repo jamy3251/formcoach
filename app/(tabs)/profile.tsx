@@ -194,7 +194,7 @@ export default function ProfileScreen() {
           </Pressable>
         )}
 
-        <View style={{ height: Platform.OS === 'web' ? 34 : 100 }} />
+        <View style={{ height: Platform.OS === 'web' ? 84 : 120 }} />
       </ScrollView>
     </View>
   );
