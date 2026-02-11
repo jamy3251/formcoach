@@ -31,11 +31,12 @@ const LEVEL_COLORS = {
   advanced: Colors.secondary,
 };
 
-function DayCard({ day, isActive, isCompleted, onToggle, index }: {
+function DayCard({ day, isActive, isCompleted, onStartSession, programId, index }: {
   day: ProgramDay;
   isActive: boolean;
   isCompleted: boolean;
-  onToggle: () => void;
+  onStartSession: (dayLabel: string) => void;
+  programId: string;
   index: number;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -120,14 +121,20 @@ function DayCard({ day, isActive, isCompleted, onToggle, index }: {
             {isActive && !isCompleted && (
               <Pressable
                 onPress={() => {
-                  Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-                  onToggle();
+                  Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Heavy);
+                  onStartSession(day.dayLabel);
                 }}
-                style={styles.completeDayBtn}
+                style={styles.startDayBtn}
               >
-                <Ionicons name="checkmark-circle" size={18} color={Colors.textInverse} />
-                <Text style={styles.completeDayText}>오늘 완료</Text>
+                <MaterialIcons name="play-arrow" size={20} color={Colors.textInverse} />
+                <Text style={styles.startDayText}>운동 시작</Text>
               </Pressable>
+            )}
+            {isCompleted && (
+              <View style={styles.completedBanner}>
+                <Ionicons name="checkmark-circle" size={16} color={Colors.primary} />
+                <Text style={styles.completedBannerText}>코칭 완료</Text>
+              </View>
             )}
           </View>
         )}
@@ -176,8 +183,11 @@ export default function ProgramDetailScreen() {
     setActiveProgram(null);
   };
 
-  const handleCompleteDay = (dayLabel: string) => {
-    completeDay(dayLabel);
+  const handleStartSession = (dayLabel: string) => {
+    router.push({
+      pathname: '/program-session',
+      params: { programId: program.id, dayLabel },
+    });
   };
 
   const machineCount = program.days.reduce(
@@ -274,7 +284,8 @@ export default function ProgramDetailScreen() {
               day={day}
               isActive={isActiveProgram}
               isCompleted={isCompleted}
-              onToggle={() => handleCompleteDay(day.dayLabel)}
+              onStartSession={handleStartSession}
+              programId={program.id}
               index={i}
             />
           );
@@ -406,11 +417,16 @@ const styles = StyleSheet.create({
   statLabel: { fontSize: 10, color: Colors.textTertiary },
   statValue: { fontSize: 11, fontWeight: '600' as const, color: Colors.textSecondary },
   exerciseNote: { fontSize: 11, color: Colors.textTertiary, marginTop: 4, fontStyle: 'italic' },
-  completeDayBtn: {
+  startDayBtn: {
     flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6,
-    backgroundColor: Colors.primary, borderRadius: 10, paddingVertical: 10, marginTop: 10,
+    backgroundColor: Colors.primary, borderRadius: 10, paddingVertical: 12, marginTop: 10,
   },
-  completeDayText: { fontSize: 14, fontWeight: '600' as const, color: Colors.textInverse },
+  startDayText: { fontSize: 15, fontWeight: '700' as const, color: Colors.textInverse },
+  completedBanner: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6,
+    backgroundColor: `${Colors.primary}15`, borderRadius: 10, paddingVertical: 10, marginTop: 10,
+  },
+  completedBannerText: { fontSize: 13, fontWeight: '600' as const, color: Colors.primary },
   bottomBar: {
     position: 'absolute', bottom: 0, left: 0, right: 0, paddingHorizontal: 20,
     paddingTop: 12, backgroundColor: Colors.bg, borderTopWidth: 1, borderTopColor: Colors.border,
