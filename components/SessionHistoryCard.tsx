@@ -17,8 +17,8 @@ export function SessionHistoryCard({ session, onPress }: SessionHistoryCardProps
   };
 
   const date = new Date(session.startedAt);
-  const dateStr = date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-  const timeStr = date.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+  const dateStr = `${date.getMonth() + 1}/${date.getDate()}`;
+  const timeStr = `${date.getHours()}:${date.getMinutes().toString().padStart(2, '0')}`;
   const durationMin = Math.round(session.duration / 60);
   const scoreColor = getScoreColor(session.overallFormScore);
 
@@ -34,17 +34,15 @@ export function SessionHistoryCard({ session, onPress }: SessionHistoryCardProps
       </View>
       <View style={styles.center}>
         <Text style={styles.exerciseName}>{session.exerciseName}</Text>
-        <Text style={styles.meta}>
-          {dateStr} at {timeStr}
-        </Text>
+        <Text style={styles.meta}>{dateStr} {timeStr}</Text>
         <View style={styles.statsRow}>
           <View style={styles.miniStat}>
             <MaterialIcons name="repeat" size={13} color={Colors.textTertiary} />
-            <Text style={styles.miniStatText}>{session.totalReps} reps</Text>
+            <Text style={styles.miniStatText}>{session.totalReps}회</Text>
           </View>
           <View style={styles.miniStat}>
             <MaterialIcons name="timer" size={13} color={Colors.textTertiary} />
-            <Text style={styles.miniStatText}>{durationMin}min</Text>
+            <Text style={styles.miniStatText}>{durationMin}분</Text>
           </View>
           <View style={styles.miniStat}>
             <MaterialIcons name="compare-arrows" size={13} color={Colors.textTertiary} />
@@ -65,59 +63,20 @@ function getScoreColor(score: number): string {
 
 const styles = StyleSheet.create({
   card: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: Colors.bgCard,
-    borderRadius: 14,
-    padding: 14,
-    marginBottom: 10,
-    borderWidth: 1,
-    borderColor: Colors.border,
+    flexDirection: 'row', alignItems: 'center', backgroundColor: Colors.bgCard,
+    borderRadius: 14, padding: 14, marginBottom: 10, borderWidth: 1, borderColor: Colors.border,
   },
-  pressed: {
-    opacity: 0.85,
-    transform: [{ scale: 0.98 }],
-  },
-  left: {
-    marginRight: 12,
-  },
+  pressed: { opacity: 0.85, transform: [{ scale: 0.98 }] },
+  left: { marginRight: 12 },
   scoreCircle: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
-    borderWidth: 2.5,
-    alignItems: 'center',
-    justifyContent: 'center',
+    width: 48, height: 48, borderRadius: 24, borderWidth: 2.5,
+    alignItems: 'center', justifyContent: 'center',
   },
-  scoreValue: {
-    fontSize: 17,
-    fontWeight: '700' as const,
-  },
-  center: {
-    flex: 1,
-  },
-  exerciseName: {
-    fontSize: 15,
-    fontWeight: '600' as const,
-    color: Colors.textPrimary,
-    marginBottom: 3,
-  },
-  meta: {
-    fontSize: 12,
-    color: Colors.textTertiary,
-    marginBottom: 6,
-  },
-  statsRow: {
-    flexDirection: 'row',
-    gap: 12,
-  },
-  miniStat: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 3,
-  },
-  miniStatText: {
-    fontSize: 12,
-    color: Colors.textSecondary,
-  },
+  scoreValue: { fontSize: 17, fontWeight: '700' as const },
+  center: { flex: 1 },
+  exerciseName: { fontSize: 15, fontWeight: '600' as const, color: Colors.textPrimary, marginBottom: 3 },
+  meta: { fontSize: 12, color: Colors.textTertiary, marginBottom: 6 },
+  statsRow: { flexDirection: 'row', gap: 12 },
+  miniStat: { flexDirection: 'row', alignItems: 'center', gap: 3 },
+  miniStatText: { fontSize: 12, color: Colors.textSecondary },
 });
