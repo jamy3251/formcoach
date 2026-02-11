@@ -11,6 +11,7 @@ Key features:
 - **Live workout sessions**: Real-time form scoring, rep counting, tempo tracking, and cue feedback
 - **Post-session reports**: Detailed analysis with form scores, ROM percentages, symmetry scores, and muscle activation data
 - **Video Analysis Lab (기록실)**: Record/upload workout videos for AI form analysis with exercise-specific error detection, muscle activation estimates, tempo analysis, and improvement suggestions
+- **Workout Programs**: Structured training routines (3/4/5-day splits across beginner/intermediate/advanced levels) with day-by-day exercise breakdowns, sets/reps/rest info, equipment types, machine percentages, and active program tracking with weekly progress
 - **Progress history**: Track sessions over time with trends and weekly stats
 
 ## User Preferences
@@ -84,6 +85,7 @@ app/
   session/[id].tsx     — Active workout session
   report/[id].tsx      — Post-workout report
   analysis-detail/[id].tsx — Video analysis detail view
+  program/[id].tsx     — Workout program detail view
 ```
 
 ## External Dependencies
