@@ -5,9 +5,9 @@ import {
   StyleSheet,
   Pressable,
   Platform,
-  Alert,
   Vibration,
   ScrollView,
+  Modal,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useLocalSearchParams, router } from 'expo-router';
@@ -107,6 +107,7 @@ export default function ProgramSessionScreen() {
   const [breathePhase, setBreathePhase] = useState<'in' | 'out'>('in');
   const [dangerPaused, setDangerPaused] = useState(false);
   const [movementPhase, setMovementPhase] = useState('준비');
+  const [showQuitModal, setShowQuitModal] = useState(false);
   const [allReps, setAllReps] = useState<RepData[][]>([[]]);
 
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -345,21 +346,47 @@ export default function ProgramSessionScreen() {
   };
 
   const handleQuit = () => {
-    Alert.alert(
-      '운동 종료',
-      `${completedExResults.length}/${dayExercises.length} 종목 완료. 정말 종료할까요?`,
-      [
-        { text: '계속', style: 'cancel' },
-        { text: '종료', style: 'destructive', onPress: () => {
-          clearAllIntervals();
-          if (completedExResults.length > 0 && completedExResults.length === dayExercises.length) {
-            completeDay(dayLabel!);
-          }
-          router.back();
-        }},
-      ]
-    );
+    setShowQuitModal(true);
   };
+
+  const confirmQuit = () => {
+    setShowQuitModal(false);
+    clearAllIntervals();
+    if (completedExResults.length > 0 && completedExResults.length === dayExercises.length) {
+      completeDay(dayLabel!);
+    }
+    router.back();
+  };
+
+  const renderQuitModal = () => (
+    <Modal visible={showQuitModal} transparent animationType="fade" onRequestClose={() => setShowQuitModal(false)}>
+      <Pressable style={styles.quitOverlay} onPress={() => setShowQuitModal(false)}>
+        <View style={styles.quitDialog}>
+          <View style={styles.quitIconWrap}>
+            <MaterialIcons name="pause-circle-outline" size={40} color={Colors.secondary} />
+          </View>
+          <Text style={styles.quitTitle}>운동 종료</Text>
+          <Text style={styles.quitMessage}>
+            {completedExResults.length}/{dayExercises.length} 종목 완료{'\n'}정말 종료할까요?
+          </Text>
+          <View style={styles.quitButtons}>
+            <Pressable
+              onPress={() => setShowQuitModal(false)}
+              style={({ pressed }) => [styles.quitBtnContinue, pressed && { opacity: 0.8 }]}
+            >
+              <Text style={styles.quitBtnContinueText}>계속하기</Text>
+            </Pressable>
+            <Pressable
+              onPress={confirmQuit}
+              style={({ pressed }) => [styles.quitBtnExit, pressed && { opacity: 0.8 }]}
+            >
+              <Text style={styles.quitBtnExitText}>종료</Text>
+            </Pressable>
+          </View>
+        </View>
+      </Pressable>
+    </Modal>
+  );
 
   const formatTime = (s: number) => {
     const m = Math.floor(s / 60);
@@ -495,6 +522,7 @@ export default function ProgramSessionScreen() {
             <Text style={styles.goLabel}>탭하여 시작</Text>
           </Animated.View>
         </View>
+        {renderQuitModal()}
       </View>
     );
   }
@@ -538,6 +566,7 @@ export default function ProgramSessionScreen() {
             </Pressable>
           </Animated.View>
         </View>
+        {renderQuitModal()}
       </View>
     );
   }
@@ -604,6 +633,7 @@ export default function ProgramSessionScreen() {
             <MaterialIcons name="arrow-forward" size={22} color={Colors.textInverse} />
           </Pressable>
         </Animated.View>
+        {renderQuitModal()}
       </View>
     );
   }
@@ -784,6 +814,7 @@ export default function ProgramSessionScreen() {
           visible={showCue}
         />
       </View>
+      {renderQuitModal()}
     </View>
   );
 }
@@ -791,10 +822,10 @@ export default function ProgramSessionScreen() {
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: Colors.bg },
   errorText: { fontSize: 16, color: Colors.textSecondary, textAlign: 'center', marginTop: 40 },
-  topBar: { paddingHorizontal: 16, paddingVertical: 8, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  topBar: { paddingHorizontal: 16, paddingVertical: 8, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', zIndex: 10 },
   closeBtn: {
-    width: 40, height: 40, borderRadius: 20, backgroundColor: Colors.bgCard,
-    alignItems: 'center', justifyContent: 'center',
+    width: 44, height: 44, borderRadius: 22, backgroundColor: Colors.bgCard,
+    alignItems: 'center', justifyContent: 'center', zIndex: 10,
   },
   exProgressBadge: {
     backgroundColor: `${Colors.primary}20`, paddingHorizontal: 14, paddingVertical: 6, borderRadius: 16,
@@ -999,4 +1030,27 @@ const styles = StyleSheet.create({
     backgroundColor: Colors.primary, paddingVertical: 16, borderRadius: 14,
   },
   doneBtnText: { fontSize: 17, fontWeight: '700' as const, color: Colors.textInverse },
+
+  quitOverlay: {
+    flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', alignItems: 'center', justifyContent: 'center',
+    padding: 24,
+  },
+  quitDialog: {
+    backgroundColor: Colors.bgCard, borderRadius: 20, padding: 28, width: '100%', maxWidth: 320,
+    alignItems: 'center', borderWidth: 1, borderColor: Colors.border,
+  },
+  quitIconWrap: { marginBottom: 12 },
+  quitTitle: { fontSize: 18, fontWeight: '700' as const, color: Colors.textPrimary, marginBottom: 8 },
+  quitMessage: { fontSize: 14, color: Colors.textSecondary, textAlign: 'center', lineHeight: 20, marginBottom: 20 },
+  quitButtons: { flexDirection: 'row', gap: 12, width: '100%' },
+  quitBtnContinue: {
+    flex: 1, paddingVertical: 14, borderRadius: 12, backgroundColor: Colors.primary,
+    alignItems: 'center', justifyContent: 'center',
+  },
+  quitBtnContinueText: { fontSize: 15, fontWeight: '700' as const, color: Colors.textInverse },
+  quitBtnExit: {
+    flex: 1, paddingVertical: 14, borderRadius: 12, backgroundColor: `${Colors.secondary}15`,
+    alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: `${Colors.secondary}30`,
+  },
+  quitBtnExitText: { fontSize: 15, fontWeight: '600' as const, color: Colors.secondary },
 });
