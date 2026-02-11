@@ -68,6 +68,34 @@ export interface WorkoutSession {
   avgMuscleActivation: MuscleActivation[];
 }
 
+export interface VideoAnalysisError {
+  timestamp: number;
+  label: string;
+  severity: 'warning' | 'danger';
+  description: string;
+}
+
+export interface VideoAnalysis {
+  id: string;
+  exerciseId?: string;
+  exerciseName: string;
+  videoUri: string;
+  thumbnailUri?: string;
+  analyzedAt: string;
+  duration: number;
+  overallFormScore: number;
+  detectedReps: number;
+  errors: VideoAnalysisError[];
+  insights: string[];
+  muscleActivation: MuscleActivation[];
+  romEstimate: number;
+  symmetryScore: number;
+  tempoAnalysis: { avgTempo: number; consistency: number };
+  improvements: string[];
+  status: 'analyzing' | 'complete' | 'failed';
+  analysisProgress: number;
+}
+
 export interface UserProfile {
   name: string;
   fitnessLevel: 'beginner' | 'intermediate' | 'advanced';
@@ -91,6 +119,10 @@ interface FitnessContextValue {
   streak: number;
   weeklyStats: { totalWorkouts: number; avgFormScore: number; totalReps: number; romChange: number; symmetryChange: number };
   hasOnboarded: boolean;
+  videoAnalyses: VideoAnalysis[];
+  addVideoAnalysis: (a: VideoAnalysis) => void;
+  updateVideoAnalysis: (id: string, updates: Partial<VideoAnalysis>) => void;
+  getVideoAnalysis: (id: string) => VideoAnalysis | undefined;
 }
 
 const FitnessContext = createContext<FitnessContextValue | null>(null);
@@ -277,6 +309,7 @@ const EXERCISES: ExerciseTemplate[] = [
 export function FitnessProvider({ children }: { children: ReactNode }) {
   const [profile, setProfileState] = useState<UserProfile | null>(null);
   const [sessions, setSessions] = useState<WorkoutSession[]>([]);
+  const [videoAnalyses, setVideoAnalyses] = useState<VideoAnalysis[]>([]);
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
@@ -285,12 +318,14 @@ export function FitnessProvider({ children }: { children: ReactNode }) {
 
   const loadData = async () => {
     try {
-      const [profileStr, sessionsStr] = await Promise.all([
+      const [profileStr, sessionsStr, analysesStr] = await Promise.all([
         AsyncStorage.getItem('fc_profile'),
         AsyncStorage.getItem('fc_sessions'),
+        AsyncStorage.getItem('fc_video_analyses'),
       ]);
       if (profileStr) setProfileState(JSON.parse(profileStr));
       if (sessionsStr) setSessions(JSON.parse(sessionsStr));
+      if (analysesStr) setVideoAnalyses(JSON.parse(analysesStr));
     } catch (e) {
       console.error('Failed to load data:', e);
     } finally {
@@ -314,6 +349,26 @@ export function FitnessProvider({ children }: { children: ReactNode }) {
   const getSession = useCallback((id: string) => {
     return sessions.find(s => s.id === id);
   }, [sessions]);
+
+  const addVideoAnalysis = useCallback(async (a: VideoAnalysis) => {
+    setVideoAnalyses(prev => {
+      const updated = [a, ...prev];
+      AsyncStorage.setItem('fc_video_analyses', JSON.stringify(updated));
+      return updated;
+    });
+  }, []);
+
+  const updateVideoAnalysis = useCallback(async (id: string, updates: Partial<VideoAnalysis>) => {
+    setVideoAnalyses(prev => {
+      const updated = prev.map(a => a.id === id ? { ...a, ...updates } : a);
+      AsyncStorage.setItem('fc_video_analyses', JSON.stringify(updated));
+      return updated;
+    });
+  }, []);
+
+  const getVideoAnalysis = useCallback((id: string) => {
+    return videoAnalyses.find(a => a.id === id);
+  }, [videoAnalyses]);
 
   const hasOnboarded = useMemo(() => {
     return profile?.onboardingComplete === true;
@@ -389,7 +444,11 @@ export function FitnessProvider({ children }: { children: ReactNode }) {
     streak,
     weeklyStats,
     hasOnboarded,
-  }), [profile, setProfile, sessions, addSession, getSession, isLoading, streak, weeklyStats, hasOnboarded]);
+    videoAnalyses,
+    addVideoAnalysis,
+    updateVideoAnalysis,
+    getVideoAnalysis,
+  }), [profile, setProfile, sessions, addSession, getSession, isLoading, streak, weeklyStats, hasOnboarded, videoAnalyses, addVideoAnalysis, updateVideoAnalysis, getVideoAnalysis]);
 
   return (
     <FitnessContext.Provider value={value}>

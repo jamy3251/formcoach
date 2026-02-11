@@ -18,6 +18,10 @@ function NativeTabLayout() {
         <Icon sf={{ default: "dumbbell", selected: "dumbbell.fill" }} />
         <Label>운동</Label>
       </NativeTabs.Trigger>
+      <NativeTabs.Trigger name="analysis">
+        <Icon sf={{ default: "video", selected: "video.fill" }} />
+        <Label>기록실</Label>
+      </NativeTabs.Trigger>
       <NativeTabs.Trigger name="history">
         <Icon sf={{ default: "chart.bar", selected: "chart.bar.fill" }} />
         <Label>기록</Label>
@@ -75,6 +79,15 @@ function ClassicTabLayout() {
           title: "운동",
           tabBarIcon: ({ color, size }) => (
             <Ionicons name="barbell-outline" size={size} color={color} />
+          ),
+        }}
+      />
+      <Tabs.Screen
+        name="analysis"
+        options={{
+          title: "기록실",
+          tabBarIcon: ({ color, size }) => (
+            <Ionicons name="videocam-outline" size={size} color={color} />
           ),
         }}
       />
