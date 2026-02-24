@@ -200,7 +200,7 @@ export default function ProgramDetailScreen() {
   return (
     <View style={[styles.container, { paddingTop: topPad }]}>
       <View style={styles.headerBar}>
-        <Pressable onPress={() => router.back()} style={styles.backBtn}>
+        <Pressable onPress={() => router.back()} accessibilityLabel="뒤로가기" accessibilityRole="button" style={styles.backBtn}>
           <Ionicons name="chevron-back" size={24} color={Colors.textPrimary} />
         </Pressable>
         {program.id.startsWith('custom_') && (
@@ -210,6 +210,8 @@ export default function ProgramDetailScreen() {
               deleteCustomProgram(program.id);
               router.back();
             }}
+            accessibilityLabel="프로그램 삭제"
+            accessibilityRole="button"
             style={styles.deleteBtn}
           >
             <Ionicons name="trash-outline" size={20} color={Colors.secondary} />
@@ -314,6 +316,8 @@ export default function ProgramDetailScreen() {
           <View style={styles.bottomRow}>
             <Pressable
               onPress={handleStopProgram}
+              accessibilityLabel="프로그램 중단"
+              accessibilityRole="button"
               style={({ pressed }) => [styles.stopBtn, pressed && { opacity: 0.8 }]}
             >
               <Ionicons name="close" size={20} color={Colors.secondary} />
@@ -327,6 +331,8 @@ export default function ProgramDetailScreen() {
         ) : (
           <Pressable
             onPress={handleStartProgram}
+            accessibilityLabel="프로그램 시작"
+            accessibilityRole="button"
             style={({ pressed }) => [pressed && { opacity: 0.9, transform: [{ scale: 0.98 }] }]}
           >
             <LinearGradient

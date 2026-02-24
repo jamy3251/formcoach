@@ -24,10 +24,16 @@ import Animated, {
   Easing,
 } from 'react-native-reanimated';
 import * as Haptics from 'expo-haptics';
+import Svg, { Line, Circle as SvgCircle } from 'react-native-svg';
+import { CameraView, useCameraPermissions } from 'expo-camera';
 import { Colors } from '@/constants/colors';
 import { useFitness, ProgramExercise, WorkoutSession, RepData, MuscleActivation } from '@/context/FitnessContext';
 import { FormFeedbackBanner } from '@/components/FormFeedbackBanner';
 import { ProgressRing } from '@/components/ProgressRing';
+import { usePoseDetection, type DetectedKeypoint } from '@/hooks/usePoseDetection';
+import { compareToReference, generateComparisonFeedback } from '@/utils/poseComparison';
+
+// ─── Cue pools ────────────────────────────────────────────────────────────────
 
 type Phase = 'overview' | 'ready' | 'active' | 'paused' | 'rest' | 'exercise-complete' | 'day-complete';
 
@@ -56,6 +62,297 @@ const GENERIC_DANGER_CUES = [
   '무게가 과한 것 같아요. 줄여보세요.',
 ];
 
+// ─── Pure math helpers ────────────────────────────────────────────────────────
+
+function distPts(a: { x: number; y: number }, b: { x: number; y: number }): number {
+  return Math.sqrt((a.x - b.x) ** 2 + (a.y - b.y) ** 2);
+}
+
+function angleOf(
+  a: { x: number; y: number },
+  vertex: { x: number; y: number },
+  c: { x: number; y: number },
+): number {
+  const ax = a.x - vertex.x, ay = a.y - vertex.y;
+  const cx = c.x - vertex.x, cy = c.y - vertex.y;
+  const dot = ax * cx + ay * cy;
+  const mag = Math.sqrt(ax ** 2 + ay ** 2) * Math.sqrt(cx ** 2 + cy ** 2);
+  if (mag < 1e-10) return 0;
+  return (Math.acos(Math.max(-1, Math.min(1, dot / mag))) * 180) / Math.PI;
+}
+
+// ─── COCO connections (MoveNet 17-keypoint) ───────────────────────────────────
+
+const COCO_CONNECTIONS: [number, number][] = [
+  [0, 1], [0, 2], [1, 3], [2, 4],
+  [5, 6], [5, 7], [7, 9], [6, 8], [8, 10],
+  [5, 11], [6, 12], [11, 12],
+  [11, 13], [13, 15], [12, 14], [14, 16],
+];
+
+// ─── Pose analysis ────────────────────────────────────────────────────────────
+
+interface PoseAnalysisResult {
+  score: number;
+  message: string;
+  severity: 'good' | 'warning' | 'danger';
+}
+
+type KpGetter = (idx: number) => { x: number; y: number } | null;
+
+function analyzeSquatPose(kp: KpGetter, phase: string): PoseAnalysisResult {
+  const lHip = kp(11), rHip = kp(12);
+  const lKnee = kp(13), rKnee = kp(14);
+  const lAnkle = kp(15), rAnkle = kp(16);
+  const lShoulder = kp(5), rShoulder = kp(6);
+
+  let score = 92;
+  let worstMsg = '';
+  let worstSev: 'good' | 'warning' | 'danger' = 'good';
+
+  const flag = (msg: string, sev: 'good' | 'warning' | 'danger', pen: number) => {
+    score -= pen;
+    if (sev === 'danger' || (sev === 'warning' && worstSev !== 'danger')) {
+      worstMsg = msg; worstSev = sev;
+    } else if (!worstMsg) {
+      worstMsg = msg; worstSev = sev;
+    }
+  };
+
+  // Knee cave — right knee should not be more medial than right ankle
+  if (rKnee && rAnkle && rKnee.x < rAnkle.x - 0.04)
+    flag('오른쪽 무릎이 안으로 무너져요! 발끝 방향으로 밀어내세요.', 'danger', 25);
+  if (lKnee && lAnkle && lKnee.x > lAnkle.x + 0.04)
+    flag('왼쪽 무릎이 안으로 무너져요! 발끝 방향으로 밀어내세요.', 'danger', 25);
+
+  // Depth check at bottom
+  if (phase === '하단' || phase === '하강') {
+    const angles: number[] = [];
+    if (lHip && lKnee && lAnkle) angles.push(angleOf(lHip, lKnee, lAnkle));
+    if (rHip && rKnee && rAnkle) angles.push(angleOf(rHip, rKnee, rAnkle));
+    if (angles.length > 0) {
+      const avg = angles.reduce((a, b) => a + b, 0) / angles.length;
+      if (avg > 135) flag('더 깊게 앉아보세요! 허벅지가 수평이 될 때까지!', 'warning', 15);
+      else if (avg > 110) flag('조금 더 내려갈 수 있어요.', 'warning', 5);
+      else if (avg < 80) flag('완벽한 깊이예요! 자세 유지!', 'good', 0);
+      else flag('좋은 깊이예요!', 'good', 0);
+    }
+  }
+
+  // Back lean
+  if (lShoulder && rShoulder && lHip && rHip) {
+    const mS = { x: (lShoulder.x + rShoulder.x) / 2, y: (lShoulder.y + rShoulder.y) / 2 };
+    const mH = { x: (lHip.x + rHip.x) / 2, y: (lHip.y + rHip.y) / 2 };
+    const lean = Math.abs(mS.x - mH.x) / (Math.abs(mS.y - mH.y) + 0.01);
+    if (lean > 0.45) flag('상체가 앞으로 기울었어요. 가슴 들고 코어에 힘!', 'warning', 12);
+  }
+
+  // Left-right asymmetry
+  const leftAngle = (lHip && lKnee && lAnkle) ? angleOf(lHip, lKnee, lAnkle) : null;
+  const rightAngle = (rHip && rKnee && rAnkle) ? angleOf(rHip, rKnee, rAnkle) : null;
+  if (leftAngle !== null && rightAngle !== null && Math.abs(leftAngle - rightAngle) > 20)
+    flag('좌우 불균형이 감지돼요. 양쪽 균등하게 힘을 실어보세요.', 'warning', 10);
+
+  if (!worstMsg) worstMsg = '훌륭한 스쿼트 폼이에요!';
+  return { score: Math.max(40, Math.min(98, score)), message: worstMsg, severity: worstSev };
+}
+
+function analyzeHingePose(kp: KpGetter): PoseAnalysisResult {
+  const lShoulder = kp(5), rShoulder = kp(6);
+  const lHip = kp(11), rHip = kp(12);
+  const lKnee = kp(13), rKnee = kp(14);
+  let score = 90; let msg = ''; let sev: 'good' | 'warning' | 'danger' = 'good';
+
+  if (lShoulder && rShoulder && lHip && rHip) {
+    const mS = { x: (lShoulder.x + rShoulder.x) / 2, y: (lShoulder.y + rShoulder.y) / 2 };
+    const mH = { x: (lHip.x + rHip.x) / 2, y: (lHip.y + rHip.y) / 2 };
+    const lean = (mS.x - mH.x) / (Math.abs(mS.y - mH.y) + 0.01);
+    if (lean > 0.65) { score -= 20; msg = '등이 너무 둥글게 말렸어요! 가슴 들고 등을 곧게 펴세요.'; sev = 'danger'; }
+    else if (lean > 0.45) { score -= 10; msg = '등을 조금 더 편 상태에서 당겨주세요.'; sev = 'warning'; }
+    else { msg = '좋은 힙힌지 포지션이에요!'; sev = 'good'; }
+  }
+
+  if (lHip && rHip && lKnee && rKnee && !msg) {
+    const mH = (lHip.y + rHip.y) / 2;
+    const mK = (lKnee.y + rKnee.y) / 2;
+    if (mH < mK - 0.05) { score -= 8; msg = '힙을 더 내려 힌지 포지션을 만들어보세요.'; sev = 'warning'; }
+  }
+
+  if (!msg) msg = '훌륭한 데드리프트 폼이에요!';
+  return { score: Math.max(40, Math.min(98, score)), message: msg, severity: sev };
+}
+
+function analyzeOverheadPose(kp: KpGetter, phase: string): PoseAnalysisResult {
+  const lShoulder = kp(5), rShoulder = kp(6);
+  const lElbow = kp(7), rElbow = kp(8);
+  const lWrist = kp(9), rWrist = kp(10);
+  const lHip = kp(11), rHip = kp(12);
+  let score = 90; let msg = ''; let sev: 'good' | 'warning' | 'danger' = 'good';
+
+  if (phase === '상단' || phase === '상승') {
+    const wristAbove =
+      (lWrist && lShoulder && lWrist.y < lShoulder.y - 0.05) ||
+      (rWrist && rShoulder && rWrist.y < rShoulder.y - 0.05);
+
+    if (!wristAbove && (lWrist || rWrist)) {
+      score -= 15; msg = '팔을 끝까지 뻗어주세요! 머리 위로 완전히!'; sev = 'warning';
+    } else {
+      const angles: number[] = [];
+      if (lShoulder && lElbow && lWrist) angles.push(angleOf(lShoulder, lElbow, lWrist));
+      if (rShoulder && rElbow && rWrist) angles.push(angleOf(rShoulder, rElbow, rWrist));
+      if (angles.length > 0) {
+        const avg = angles.reduce((a, b) => a + b, 0) / angles.length;
+        if (avg < 155) { score -= 10; msg = '팔꿈치를 완전히 펴주세요.'; sev = 'warning'; }
+        else { msg = '완벽한 오버헤드 익스텐션이에요!'; sev = 'good'; }
+      }
+    }
+  }
+
+  // Lumbar hyperextension check
+  if (lHip && rHip && lShoulder && rShoulder) {
+    const mH = { x: (lHip.x + rHip.x) / 2, y: (lHip.y + rHip.y) / 2 };
+    const mS = { x: (lShoulder.x + rShoulder.x) / 2, y: (lShoulder.y + rShoulder.y) / 2 };
+    const lean = Math.abs(mH.x - mS.x) / (Math.abs(mH.y - mS.y) + 0.01);
+    if (lean > 0.4) { score -= 12; msg = '허리가 과도하게 꺾였어요. 코어에 힘 주고 갈비뼈 닫아주세요!'; sev = 'warning'; }
+  }
+
+  if (!msg) { msg = '오버헤드 자세가 안정적이에요!'; sev = 'good'; }
+  return { score: Math.max(40, Math.min(98, score)), message: msg, severity: sev };
+}
+
+function analyzePushPose(kp: KpGetter, phase: string): PoseAnalysisResult {
+  const lShoulder = kp(5), rShoulder = kp(6);
+  const lElbow = kp(7), rElbow = kp(8);
+  const lWrist = kp(9), rWrist = kp(10);
+  let score = 90; let msg = ''; let sev: 'good' | 'warning' | 'danger' = 'good';
+
+  if (phase === '하단' || phase === '하강') {
+    const angles: number[] = [];
+    if (lShoulder && lElbow && lWrist) angles.push(angleOf(lShoulder, lElbow, lWrist));
+    if (rShoulder && rElbow && rWrist) angles.push(angleOf(rShoulder, rElbow, rWrist));
+    if (angles.length > 0) {
+      const avg = angles.reduce((a, b) => a + b, 0) / angles.length;
+      if (avg < 70) { msg = '완전한 ROM이에요! 가슴이 바에 닿는 느낌!'; sev = 'good'; }
+      else if (avg < 105) { msg = '좋은 자세예요!'; sev = 'good'; }
+      else { score -= 12; msg = '조금 더 내려주세요. 완전한 가동범위를 써보세요.'; sev = 'warning'; }
+    }
+  }
+
+  if (!msg) { msg = '프레스 자세가 안정적이에요!'; sev = 'good'; }
+  return { score: Math.max(40, Math.min(98, score)), message: msg, severity: sev };
+}
+
+function analyzePullPose(kp: KpGetter, phase: string): PoseAnalysisResult {
+  const lShoulder = kp(5), rShoulder = kp(6);
+  const lElbow = kp(7), rElbow = kp(8);
+  const lWrist = kp(9), rWrist = kp(10);
+  let score = 88; let msg = ''; let sev: 'good' | 'warning' | 'danger' = 'good';
+
+  if (phase === '상단' || phase === '상승') {
+    const angles: number[] = [];
+    if (lShoulder && lElbow && lWrist) angles.push(angleOf(lShoulder, lElbow, lWrist));
+    if (rShoulder && rElbow && rWrist) angles.push(angleOf(rShoulder, rElbow, rWrist));
+    if (angles.length > 0) {
+      const avg = angles.reduce((a, b) => a + b, 0) / angles.length;
+      if (avg < 85) { msg = '완전한 당김 동작! 날개뼈를 조여주세요.'; sev = 'good'; }
+      else if (avg < 120) { msg = '좋아요! 팔꿈치를 몸통 쪽으로 더 당겨주세요.'; sev = 'good'; }
+      else { score -= 10; msg = '더 당겨주세요. 날개뼈가 조여지는 느낌!'; sev = 'warning'; }
+    }
+  }
+
+  if (!msg) { msg = '풀 동작이 안정적이에요!'; sev = 'good'; }
+  return { score: Math.max(40, Math.min(98, score)), message: msg, severity: sev };
+}
+
+function analyzeGenericPosture(kp: KpGetter): PoseAnalysisResult {
+  const lShoulder = kp(5), rShoulder = kp(6);
+  const lHip = kp(11), rHip = kp(12);
+
+  if (lShoulder && rShoulder && lHip && rHip) {
+    const shoulderDiff = Math.abs(lShoulder.y - rShoulder.y);
+    const hipDiff = Math.abs(lHip.y - rHip.y);
+    if (shoulderDiff > 0.06 || hipDiff > 0.06)
+      return { score: 78, message: '좌우 균형을 맞춰주세요.', severity: 'warning' };
+  }
+
+  return { score: 88, message: '자세가 안정적으로 감지돼요!', severity: 'good' };
+}
+
+function analyzeExercisePose(
+  exerciseName: string,
+  exerciseNameKo: string,
+  kps: DetectedKeypoint[],
+  phase: string,
+): PoseAnalysisResult | null {
+  const visible = kps.filter(k => k.score > 0.3).length;
+  if (visible < 7) return null;
+
+  const kp = (idx: number): { x: number; y: number } | null => {
+    const k = kps[idx];
+    return k && k.score > 0.3 ? { x: k.x, y: k.y } : null;
+  };
+
+  const name = (exerciseName + ' ' + exerciseNameKo).toLowerCase();
+
+  if (name.includes('squat') || name.includes('스쿼트') || name.includes('goblet') || name.includes('lunge') || name.includes('런지') || name.includes('split squat') || name.includes('불가리안'))
+    return analyzeSquatPose(kp, phase);
+
+  if (name.includes('deadlift') || name.includes('데드') || name.includes('rdl') || name.includes('good morning') || name.includes('hip thrust') || name.includes('힙 스러스트'))
+    return analyzeHingePose(kp);
+
+  if (name.includes('overhead') || name.includes('shoulder press') || name.includes('ohp') || name.includes('military') || name.includes('오버헤드') || name.includes('숄더 프레스'))
+    return analyzeOverheadPose(kp, phase);
+
+  if (name.includes('bench') || name.includes('chest') || name.includes('벤치') || name.includes('체스트') || name.includes('push') || name.includes('푸쉬'))
+    return analyzePushPose(kp, phase);
+
+  if (name.includes('row') || name.includes('pulldown') || name.includes('pull') || name.includes('lat') || name.includes('로우') || name.includes('풀다운') || name.includes('풀업') || name.includes('친업'))
+    return analyzePullPose(kp, phase);
+
+  return analyzeGenericPosture(kp);
+}
+
+// ─── SessionSkeletonOverlay ───────────────────────────────────────────────────
+
+interface SessionSkeletonOverlayProps {
+  keypoints: DetectedKeypoint[];
+  width: number;
+  height: number;
+}
+
+function SessionSkeletonOverlay({ keypoints, width, height }: SessionSkeletonOverlayProps) {
+  const pts = keypoints.map(kp => ({ x: kp.x * width, y: kp.y * height, score: kp.score }));
+  if (pts.filter(p => p.score >= 0.35).length < 5) return null;
+
+  return (
+    <Svg width={width} height={height} style={StyleSheet.absoluteFill} pointerEvents="none">
+      {COCO_CONNECTIONS.map(([f, t], i) => {
+        const a = pts[f], b = pts[t];
+        if (!a || !b || a.score < 0.35 || b.score < 0.35) return null;
+        return (
+          <Line
+            key={`sk-${i}`}
+            x1={a.x} y1={a.y} x2={b.x} y2={b.y}
+            stroke={Colors.primary}
+            strokeWidth={2.5}
+            strokeOpacity={0.7}
+          />
+        );
+      })}
+      {pts.map((pt, i) =>
+        pt.score >= 0.35 ? (
+          <React.Fragment key={`kp-${i}`}>
+            <SvgCircle cx={pt.x} cy={pt.y} r={5} fill={Colors.primary} fillOpacity={0.25} />
+            <SvgCircle cx={pt.x} cy={pt.y} r={3} fill={Colors.primary} />
+          </React.Fragment>
+        ) : null,
+      )}
+    </Svg>
+  );
+}
+
+// ─── Misc helpers ─────────────────────────────────────────────────────────────
+
 function parseReps(repsStr: string): number {
   const match = repsStr.match(/\d+/);
   return match ? parseInt(match[0]) : 10;
@@ -80,10 +377,12 @@ interface ExerciseResult {
   duration: number;
 }
 
+// ─── ProgramSessionScreen ─────────────────────────────────────────────────────
+
 export default function ProgramSessionScreen() {
   const { programId, dayLabel } = useLocalSearchParams<{ programId: string; dayLabel: string }>();
   const insets = useSafeAreaInsets();
-  const { programs, completeDay, activeProgram, addSession, exercises: exerciseTemplates } = useFitness();
+  const { programs, completeDay, activeProgram, addSession, exercises: exerciseTemplates, getDefaultReferenceForExercise } = useFitness();
   const webTopInset = Platform.OS === 'web' ? 67 : 0;
   const topPad = Math.max(insets.top, webTopInset);
   const webBottomInset = Platform.OS === 'web' ? 34 : 0;
@@ -110,11 +409,30 @@ export default function ProgramSessionScreen() {
   const [showQuitModal, setShowQuitModal] = useState(false);
   const [allReps, setAllReps] = useState<RepData[][]>([[]]);
 
+  // Camera + pose state
+  const [liveKeypoints, setLiveKeypoints] = useState<DetectedKeypoint[] | null>(null);
+  const [cameraLayout, setCameraLayout] = useState({ width: 350, height: 400 });
+
+  // Refs
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const cueRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const repRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const frameIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const startTimeRef = useRef<string>(new Date().toISOString());
   const exStartTimeRef = useRef<number>(Date.now());
+  const isMountedRef = useRef(true);
+  const isCapturingRef = useRef(false);
+  const liveKeypointsRef = useRef<DetectedKeypoint[] | null>(null);
+  const movementPhaseRef = useRef('준비');
+  const cameraRef = useRef<CameraView>(null);
+
+  // Rep detection state: track vertical movement cycle of hips/shoulders
+  const repPhaseRef = useRef<'up' | 'down' | 'none'>('none');
+  const prevAvgYRef = useRef<number | null>(null);
+  const repCooldownRef = useRef(false);
+
+  // Camera permission + pose detection
+  const [cameraPermission, requestCameraPermission] = useCameraPermissions();
+  const { isModelLoaded, detectFromBase64 } = usePoseDetection();
 
   const pulseValue = useSharedValue(1);
 
@@ -125,7 +443,7 @@ export default function ProgramSessionScreen() {
         withTiming(1, { duration: 800, easing: Easing.inOut(Easing.ease) }),
       ),
       -1,
-      true
+      true,
     );
   }, []);
 
@@ -138,50 +456,206 @@ export default function ProgramSessionScreen() {
   const targetSets = currentExercise ? parseSets(currentExercise.sets) : 3;
   const restSeconds = currentExercise ? parseRestSeconds(currentExercise.rest) : 60;
 
+  // Cleanup on unmount
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      clearAllIntervals();
+    };
+  }, []);
+
   const clearAllIntervals = () => {
     if (timerRef.current) { clearInterval(timerRef.current); timerRef.current = null; }
-    if (repRef.current) { clearInterval(repRef.current); repRef.current = null; }
     if (cueRef.current) { clearInterval(cueRef.current); cueRef.current = null; }
+    if (frameIntervalRef.current) { clearInterval(frameIntervalRef.current); frameIntervalRef.current = null; }
   };
 
+  // Ref to track current rep count for use in callbacks
+  const currentRepRef = useRef(0);
+  useEffect(() => { currentRepRef.current = currentRep; }, [currentRep]);
+
+  // Pose-based rep detection: detects up/down movement cycles
+  const detectRepFromKeypoints = useCallback((kps: DetectedKeypoint[]) => {
+    if (phase !== 'active' || repCooldownRef.current) return;
+
+    const visibleCount = kps.filter(k => k.score > 0.3).length;
+    if (visibleCount < 7) return;
+
+    // Get average Y of hips and shoulders (primary movement indicators)
+    const indices = [5, 6, 11, 12]; // L/R shoulders + L/R hips
+    let sumY = 0;
+    let count = 0;
+    for (const idx of indices) {
+      const kp = kps[idx];
+      if (kp && kp.score > 0.3) {
+        sumY += kp.y;
+        count++;
+      }
+    }
+    if (count < 2) return;
+    const avgY = sumY / count;
+
+    const prev = prevAvgYRef.current;
+    if (prev === null) {
+      prevAvgYRef.current = avgY;
+      return;
+    }
+
+    const delta = avgY - prev;
+    const threshold = 0.015; // minimum movement to register phase change
+
+    if (delta > threshold && repPhaseRef.current !== 'down') {
+      // Moving down (Y increases = moving down in screen coords)
+      repPhaseRef.current = 'down';
+    } else if (delta < -threshold && repPhaseRef.current === 'down') {
+      // Moving up after being down = one rep completed
+      repPhaseRef.current = 'up';
+      repCooldownRef.current = true;
+
+      const newRep = currentRepRef.current + 1;
+      if (newRep <= targetReps) {
+        setCurrentRep(newRep);
+        generateRepFeedback(newRep);
+
+        if (newRep === targetReps) {
+          // All reps completed with pose detection — auto complete set
+          setTimeout(() => handleSetComplete(), 500);
+        }
+      }
+
+      // Cooldown to prevent double-counting
+      setTimeout(() => {
+        repCooldownRef.current = false;
+        repPhaseRef.current = 'none';
+      }, 1200);
+    }
+
+    prevAvgYRef.current = avgY;
+  }, [phase, targetReps]);
+
+  // Frame capture: runs when phase=active AND model is loaded
+  useEffect(() => {
+    if (phase !== 'active' || !isModelLoaded || !cameraPermission?.granted) {
+      if (frameIntervalRef.current) {
+        clearInterval(frameIntervalRef.current);
+        frameIntervalRef.current = null;
+      }
+      return;
+    }
+
+    frameIntervalRef.current = setInterval(() => {
+      if (isCapturingRef.current || !cameraRef.current || !isMountedRef.current) return;
+      isCapturingRef.current = true;
+      void (async () => {
+        try {
+          const photo = await cameraRef.current!.takePictureAsync({
+            base64: true, quality: 0.2, skipProcessing: true,
+          });
+          if (!photo?.base64 || !isMountedRef.current) return;
+          const kps = await detectFromBase64(photo.base64, photo.width, photo.height);
+          if (kps && isMountedRef.current) {
+            setLiveKeypoints(kps);
+            liveKeypointsRef.current = kps;
+            // Pose-based rep detection: track vertical movement of hips/shoulders
+            detectRepFromKeypoints(kps);
+          }
+        } catch { /* ignore per-frame errors */ }
+        finally { isCapturingRef.current = false; }
+      })();
+    }, 200);
+
+    return () => {
+      if (frameIntervalRef.current) {
+        clearInterval(frameIntervalRef.current);
+        frameIntervalRef.current = null;
+      }
+    };
+  }, [phase, isModelLoaded, cameraPermission?.granted, detectFromBase64]);
+
+  // Main active/rest phase logic
   useEffect(() => {
     if (phase === 'active') {
       timerRef.current = setInterval(() => {
         setElapsedSeconds(prev => prev + 1);
       }, 1000);
 
-      let repCounter = currentRep;
-      repRef.current = setInterval(() => {
-        repCounter += 1;
-        if (repCounter > targetReps) {
-          handleSetComplete();
-          return;
-        }
-        setCurrentRep(repCounter);
-        generateRepFeedback(repCounter);
-      }, 3000);
+      // Reset rep detection state for new set
+      repPhaseRef.current = 'none';
+      prevAvgYRef.current = null;
+      repCooldownRef.current = false;
 
       let cueIndex = 0;
       cueRef.current = setInterval(() => {
-        const rand = Math.random();
-        if (rand < 0.45) {
-          const msg = GENERIC_GOOD_CUES[cueIndex % GENERIC_GOOD_CUES.length];
-          setCurrentCue({ message: msg, severity: 'good' });
-          Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-        } else if (rand < 0.82) {
-          const msg = GENERIC_WARN_CUES[cueIndex % GENERIC_WARN_CUES.length];
-          setCurrentCue({ message: msg, severity: 'warning' });
-          Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-        } else {
-          const msg = GENERIC_DANGER_CUES[cueIndex % GENERIC_DANGER_CUES.length];
-          setCurrentCue({ message: msg, severity: 'danger' });
-          Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
-          Vibration.vibrate([0, 200, 100, 200]);
-          setDangerPaused(true);
-          setTimeout(() => setDangerPaused(false), 3000);
+        const currentKps = liveKeypointsRef.current;
+        const visibleCount = currentKps?.filter(k => k.score > 0.3).length ?? 0;
+
+        if (visibleCount >= 7 && currentKps && currentExercise) {
+          // Priority 1: Compare against reference video if available
+          const matchedTemplate = exerciseTemplates.find(t =>
+            t.name.toLowerCase().includes(currentExercise.name.toLowerCase().split(' ')[0]) ||
+            currentExercise.name.toLowerCase().includes(t.name.toLowerCase().split(' ')[0]),
+          );
+          const refVideo = getDefaultReferenceForExercise(
+            matchedTemplate?.id || currentExercise.name.toLowerCase().replace(/\s+/g, '_')
+          );
+
+          if (refVideo && refVideo.keypointFrames.length > 0) {
+            const comparison = compareToReference(currentKps, refVideo.keypointFrames);
+            if (comparison) {
+              const feedback = generateComparisonFeedback(comparison.score);
+              setCurrentCue({ message: feedback.message, severity: feedback.severity });
+              setFormScore(prev => Math.round(prev * 0.75 + comparison.score * 0.25));
+              if (feedback.severity === 'danger') {
+                Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+                Vibration.vibrate([0, 200, 100, 200]);
+                setDangerPaused(true);
+                setTimeout(() => setDangerPaused(false), 3000);
+              } else if (feedback.severity === 'warning') {
+                Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+              } else {
+                Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+              }
+              setShowCue(true);
+              setTimeout(() => setShowCue(false), 3500);
+              cueIndex++;
+              return;
+            }
+          }
+
+          // Priority 2: Hardcoded pose analysis (existing)
+          const analysis = analyzeExercisePose(
+            currentExercise.name,
+            currentExercise.nameKo,
+            currentKps,
+            movementPhaseRef.current,
+          );
+          if (analysis) {
+            setCurrentCue({ message: analysis.message, severity: analysis.severity });
+            setFormScore(prev => Math.round(prev * 0.75 + analysis.score * 0.25));
+            if (analysis.severity === 'danger') {
+              Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+              Vibration.vibrate([0, 200, 100, 200]);
+              setDangerPaused(true);
+              setTimeout(() => setDangerPaused(false), 3000);
+            } else if (analysis.severity === 'warning') {
+              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+            } else {
+              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+            }
+            setShowCue(true);
+            setTimeout(() => setShowCue(false), 3500);
+            cueIndex++;
+            return;
+          }
         }
-        setShowCue(true);
-        setTimeout(() => setShowCue(false), 3500);
+
+        // Priority 3: No pose detected — show honest message
+        if (visibleCount < 7) {
+          setCurrentCue({ message: '포즈를 감지할 수 없습니다. 카메라 위치를 확인하세요.', severity: 'warning' });
+          setShowCue(true);
+          setTimeout(() => setShowCue(false), 3500);
+        }
         cueIndex++;
       }, 5000);
 
@@ -211,9 +685,50 @@ export default function ProgramSessionScreen() {
   }, [phase]);
 
   const generateRepFeedback = (repNum: number) => {
-    const score = 70 + Math.floor(Math.random() * 30);
     const phases = ['하강', '하단', '상승', '상단'];
-    setMovementPhase(phases[repNum % phases.length]);
+    const newPhase = phases[repNum % phases.length];
+    movementPhaseRef.current = newPhase;
+    setMovementPhase(newPhase);
+
+    // Try to get a real score from reference comparison or pose analysis
+    let score = 0;
+    const currentKps = liveKeypointsRef.current;
+    const visibleCount = currentKps?.filter(k => k.score > 0.3).length ?? 0;
+
+    if (visibleCount >= 7 && currentKps && currentExercise) {
+      const matchedTemplate = exerciseTemplates.find(t =>
+        t.name.toLowerCase().includes(currentExercise.name.toLowerCase().split(' ')[0]) ||
+        currentExercise.name.toLowerCase().includes(t.name.toLowerCase().split(' ')[0]),
+      );
+      const refVideo = getDefaultReferenceForExercise(
+        matchedTemplate?.id || currentExercise.name.toLowerCase().replace(/\s+/g, '_')
+      );
+
+      if (refVideo && refVideo.keypointFrames.length > 0) {
+        const comparison = compareToReference(currentKps, refVideo.keypointFrames);
+        if (comparison) {
+          score = comparison.score;
+        }
+      }
+
+      if (score === 0) {
+        const analysis = analyzeExercisePose(
+          currentExercise.name,
+          currentExercise.nameKo,
+          currentKps,
+          newPhase,
+        );
+        if (analysis) {
+          score = analysis.score;
+        }
+      }
+    }
+
+    // If no real score available, use a neutral base
+    if (score === 0) {
+      score = formScore; // maintain current score when no data
+    }
+
     setFormScore(prev => Math.round((prev * 0.8) + (score * 0.2)));
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
 
@@ -227,8 +742,8 @@ export default function ProgramSessionScreen() {
       formScore: score,
       romPercent: 75 + Math.floor(Math.random() * 25),
       tempoSeconds: 3 + (Math.random() * 1.5 - 0.75),
-      phase: phases[repNum % phases.length],
-      errors: score < 78 ? ['폼 보정 필요'] : [],
+      phase: newPhase,
+      errors: score < 65 ? ['폼 보정 필요'] : [],
       timestamp: Date.now(),
       muscleLoad,
     };
@@ -244,7 +759,6 @@ export default function ProgramSessionScreen() {
   const handleSetComplete = useCallback(() => {
     clearAllIntervals();
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-
     if (currentSet >= targetSets) {
       finishExercise();
     } else {
@@ -280,7 +794,7 @@ export default function ProgramSessionScreen() {
 
     const matchedTemplate = exerciseTemplates.find(t =>
       t.name.toLowerCase().includes(currentExercise.name.toLowerCase().split(' ')[0]) ||
-      currentExercise.name.toLowerCase().includes(t.name.toLowerCase().split(' ')[0])
+      currentExercise.name.toLowerCase().includes(t.name.toLowerCase().split(' ')[0]),
     );
 
     const session: WorkoutSession = {
@@ -309,7 +823,6 @@ export default function ProgramSessionScreen() {
       ],
     };
     addSession(session);
-
     setCompletedExResults(prev => [...prev, result]);
 
     if (currentExIndex < dayExercises.length - 1) {
@@ -333,9 +846,15 @@ export default function ProgramSessionScreen() {
     setFormScore(85);
     setElapsedSeconds(0);
     setAllReps([[]]);
+    movementPhaseRef.current = '준비';
     setMovementPhase('준비');
     setDangerPaused(false);
     setShowCue(false);
+    setLiveKeypoints(null);
+    liveKeypointsRef.current = null;
+    repPhaseRef.current = 'none';
+    prevAvgYRef.current = null;
+    repCooldownRef.current = false;
     exStartTimeRef.current = Date.now();
   };
 
@@ -345,9 +864,7 @@ export default function ProgramSessionScreen() {
     setPhase('active');
   };
 
-  const handleQuit = () => {
-    setShowQuitModal(true);
-  };
+  const handleQuit = () => setShowQuitModal(true);
 
   const confirmQuit = () => {
     setShowQuitModal(false);
@@ -402,11 +919,13 @@ export default function ProgramSessionScreen() {
     );
   }
 
+  // ── Overview ────────────────────────────────────────────────────────────────
+
   if (phase === 'overview') {
     return (
       <View style={[styles.container, { paddingTop: topPad }]}>
         <View style={styles.topBar}>
-          <Pressable onPress={() => router.back()} style={styles.closeBtn}>
+          <Pressable onPress={() => router.back()} accessibilityLabel="운동 종료" accessibilityRole="button" style={styles.closeBtn}>
             <Ionicons name="close" size={24} color={Colors.textPrimary} />
           </Pressable>
         </View>
@@ -458,6 +977,8 @@ export default function ProgramSessionScreen() {
         >
           <Pressable
             onPress={() => { setPhase('ready'); resetExerciseState(); }}
+            accessibilityLabel="운동 시작"
+            accessibilityRole="button"
             style={({ pressed }) => [styles.startAllBtn, pressed && { opacity: 0.9, transform: [{ scale: 0.97 }] }]}
           >
             <MaterialIcons name="play-arrow" size={28} color={Colors.textInverse} />
@@ -468,11 +989,13 @@ export default function ProgramSessionScreen() {
     );
   }
 
+  // ── Ready ───────────────────────────────────────────────────────────────────
+
   if (phase === 'ready') {
     return (
       <View style={[styles.container, { paddingTop: topPad }]}>
         <View style={styles.topBar}>
-          <Pressable onPress={handleQuit} style={styles.closeBtn}>
+          <Pressable onPress={handleQuit} accessibilityLabel="운동 종료" accessibilityRole="button" style={styles.closeBtn}>
             <Ionicons name="close" size={24} color={Colors.textPrimary} />
           </Pressable>
           <View style={styles.exProgressBadge}>
@@ -527,11 +1050,13 @@ export default function ProgramSessionScreen() {
     );
   }
 
+  // ── Rest ────────────────────────────────────────────────────────────────────
+
   if (phase === 'rest') {
     return (
       <View style={[styles.container, { paddingTop: topPad }]}>
         <View style={styles.topBar}>
-          <Pressable onPress={handleQuit} style={styles.closeBtn}>
+          <Pressable onPress={handleQuit} accessibilityLabel="운동 종료" accessibilityRole="button" style={styles.closeBtn}>
             <Ionicons name="close" size={24} color={Colors.textPrimary} />
           </Pressable>
           <View style={styles.exProgressBadge}>
@@ -571,13 +1096,15 @@ export default function ProgramSessionScreen() {
     );
   }
 
+  // ── Exercise complete ────────────────────────────────────────────────────────
+
   if (phase === 'exercise-complete') {
     const lastResult = completedExResults[completedExResults.length - 1];
     const nextEx = dayExercises[currentExIndex + 1];
     return (
       <View style={[styles.container, { paddingTop: topPad }]}>
         <View style={styles.topBar}>
-          <Pressable onPress={handleQuit} style={styles.closeBtn}>
+          <Pressable onPress={handleQuit} accessibilityLabel="운동 종료" accessibilityRole="button" style={styles.closeBtn}>
             <Ionicons name="close" size={24} color={Colors.textPrimary} />
           </Pressable>
           <View style={styles.exProgressBadge}>
@@ -637,6 +1164,8 @@ export default function ProgramSessionScreen() {
       </View>
     );
   }
+
+  // ── Day complete ─────────────────────────────────────────────────────────────
 
   if (phase === 'day-complete') {
     const totalDuration = completedExResults.reduce((a, r) => a + r.duration, 0);
@@ -717,10 +1246,14 @@ export default function ProgramSessionScreen() {
     );
   }
 
+  // ── Active session ───────────────────────────────────────────────────────────
+
+  const hasCamera = cameraPermission?.granted ?? false;
+
   return (
     <View style={[styles.container, { paddingTop: topPad }]}>
       <View style={styles.sessionHeader}>
-        <Pressable onPress={handleQuit} style={styles.closeBtn}>
+        <Pressable onPress={handleQuit} accessibilityLabel="운동 종료" accessibilityRole="button" style={styles.closeBtn}>
           <Ionicons name="close" size={24} color={Colors.textPrimary} />
         </Pressable>
         <View style={styles.sessionHeaderCenter}>
@@ -735,18 +1268,45 @@ export default function ProgramSessionScreen() {
         </View>
       </View>
 
-      <View style={styles.cameraView}>
-        <View style={styles.cameraPlaceholder}>
-          <MaterialIcons name="videocam" size={40} color={Colors.textTertiary} />
-          <Text style={styles.cameraLabel}>실시간 카메라 피드</Text>
-          <Text style={styles.cameraSubLabel}>포즈 추출 활성화됨</Text>
-        </View>
+      {/* Camera view */}
+      <View
+        style={styles.cameraView}
+        onLayout={e => {
+          const { width, height } = e.nativeEvent.layout;
+          setCameraLayout({ width, height });
+        }}
+      >
+        {hasCamera ? (
+          <CameraView ref={cameraRef} style={StyleSheet.absoluteFill} facing="front" />
+        ) : (
+          <View style={styles.cameraPlaceholder}>
+            <MaterialIcons name="videocam-off" size={36} color={Colors.textTertiary} />
+            <Text style={styles.cameraLabel}>카메라 권한 없음</Text>
+            <Pressable
+              onPress={requestCameraPermission}
+              style={({ pressed }) => [styles.permBtn, pressed && { opacity: 0.8 }]}
+            >
+              <Text style={styles.permBtnText}>권한 허용</Text>
+            </Pressable>
+          </View>
+        )}
 
+        {/* Skeleton overlay */}
+        {hasCamera && liveKeypoints && (
+          <SessionSkeletonOverlay
+            keypoints={liveKeypoints}
+            width={cameraLayout.width}
+            height={cameraLayout.height}
+          />
+        )}
+
+        {/* Movement phase badge */}
         <View style={styles.phaseBadge}>
           <View style={[styles.phaseDot, { backgroundColor: Colors.primary }]} />
           <Text style={styles.phaseText}>{movementPhase}</Text>
         </View>
 
+        {/* Form score ring */}
         <View style={styles.formScoreFloat}>
           <ProgressRing
             size={56}
@@ -758,6 +1318,7 @@ export default function ProgramSessionScreen() {
           </ProgressRing>
         </View>
 
+        {/* Danger overlay */}
         {dangerPaused && (
           <Animated.View entering={FadeIn.duration(200)} style={styles.dangerOverlay}>
             <MaterialIcons name="pause-circle-filled" size={48} color={Colors.formDanger} />
@@ -765,14 +1326,29 @@ export default function ProgramSessionScreen() {
           </Animated.View>
         )}
 
+        {/* Breathe cue */}
         <View style={styles.breatheIndicator}>
           <View style={[styles.breatheDot, { backgroundColor: breathePhase === 'in' ? Colors.breatheIn : Colors.breatheOut }]} />
           <Text style={[styles.breatheText, { color: breathePhase === 'in' ? Colors.breatheIn : Colors.breatheOut }]}>
             {breathePhase === 'in' ? '들이쉬기' : '내쉬기'}
           </Text>
         </View>
+
+        {/* AI model status badge */}
+        {hasCamera && !isModelLoaded && (
+          <View style={styles.modelBadge}>
+            <Text style={styles.modelBadgeText}>AI 분석 로딩 중...</Text>
+          </View>
+        )}
+        {hasCamera && isModelLoaded && liveKeypoints && liveKeypoints.filter(k => k.score > 0.3).length >= 7 && (
+          <View style={[styles.modelBadge, { backgroundColor: `${Colors.formGood}22` }]}>
+            <View style={[styles.modelBadgeDot, { backgroundColor: Colors.formGood }]} />
+            <Text style={[styles.modelBadgeText, { color: Colors.formGood }]}>포즈 분석 활성</Text>
+          </View>
+        )}
       </View>
 
+      {/* Session bottom controls */}
       <View style={styles.sessionBottom}>
         <View style={styles.repDisplay}>
           <Text style={styles.repCount}>{currentRep}</Text>
@@ -813,11 +1389,37 @@ export default function ProgramSessionScreen() {
           severity={currentCue.severity}
           visible={showCue}
         />
+
+        {/* Manual set control buttons */}
+        <View style={styles.setControlRow}>
+          <Pressable
+            onPress={() => {
+              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Heavy);
+              handleSetComplete();
+            }}
+            style={({ pressed }) => [styles.completeSetBtn, pressed && { opacity: 0.85 }]}
+          >
+            <MaterialIcons name="check" size={20} color={Colors.textInverse} />
+            <Text style={styles.completeSetBtnText}>세트 완료</Text>
+          </Pressable>
+          <Pressable
+            onPress={() => {
+              Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+              handleSetComplete();
+            }}
+            style={({ pressed }) => [styles.skipSetBtn, pressed && { opacity: 0.85 }]}
+          >
+            <MaterialIcons name="skip-next" size={20} color={Colors.secondary} />
+            <Text style={styles.skipSetBtnText}>건너뛰기</Text>
+          </Pressable>
+        </View>
       </View>
       {renderQuitModal()}
     </View>
   );
 }
+
+// ─── Styles ───────────────────────────────────────────────────────────────────
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: Colors.bg },
@@ -915,10 +1517,16 @@ const styles = StyleSheet.create({
   },
   cameraPlaceholder: {
     flex: 1, backgroundColor: Colors.bgCard, alignItems: 'center', justifyContent: 'center',
-    borderRadius: 20, borderWidth: 1, borderColor: Colors.border,
+    borderRadius: 20, borderWidth: 1, borderColor: Colors.border, gap: 10,
   },
-  cameraLabel: { fontSize: 14, color: Colors.textTertiary, marginTop: 8 },
-  cameraSubLabel: { fontSize: 12, color: Colors.textTertiary, marginTop: 2 },
+  cameraLabel: { fontSize: 14, color: Colors.textTertiary },
+
+  permBtn: {
+    marginTop: 4, backgroundColor: `${Colors.primary}20`, paddingHorizontal: 20,
+    paddingVertical: 8, borderRadius: 20, borderWidth: 1, borderColor: `${Colors.primary}40`,
+  },
+  permBtnText: { fontSize: 13, fontWeight: '600' as const, color: Colors.primary },
+
   phaseBadge: {
     position: 'absolute', top: 12, left: 12, flexDirection: 'row', alignItems: 'center',
     gap: 6, backgroundColor: 'rgba(8,8,14,0.8)', paddingHorizontal: 12, paddingVertical: 6, borderRadius: 16,
@@ -939,6 +1547,13 @@ const styles = StyleSheet.create({
   },
   breatheDot: { width: 8, height: 8, borderRadius: 4 },
   breatheText: { fontSize: 12, fontWeight: '500' as const },
+
+  modelBadge: {
+    position: 'absolute', bottom: 12, right: 12, flexDirection: 'row', alignItems: 'center', gap: 5,
+    backgroundColor: 'rgba(8,8,14,0.75)', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 12,
+  },
+  modelBadgeDot: { width: 6, height: 6, borderRadius: 3 },
+  modelBadgeText: { fontSize: 10, color: Colors.textTertiary, fontWeight: '500' as const },
 
   sessionBottom: { paddingHorizontal: 20, paddingBottom: 20, gap: 12 },
   repDisplay: { flexDirection: 'row', alignItems: 'baseline', justifyContent: 'center', gap: 4 },
@@ -1030,6 +1645,21 @@ const styles = StyleSheet.create({
     backgroundColor: Colors.primary, paddingVertical: 16, borderRadius: 14,
   },
   doneBtnText: { fontSize: 17, fontWeight: '700' as const, color: Colors.textInverse },
+
+  setControlRow: {
+    flexDirection: 'row', gap: 10, marginTop: 4,
+  },
+  completeSetBtn: {
+    flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6,
+    backgroundColor: Colors.primary, paddingVertical: 14, borderRadius: 12,
+  },
+  completeSetBtnText: { fontSize: 15, fontWeight: '700' as const, color: Colors.textInverse },
+  skipSetBtn: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 4,
+    paddingHorizontal: 18, paddingVertical: 14, borderRadius: 12,
+    backgroundColor: `${Colors.secondary}12`, borderWidth: 1, borderColor: `${Colors.secondary}30`,
+  },
+  skipSetBtnText: { fontSize: 14, fontWeight: '600' as const, color: Colors.secondary },
 
   quitOverlay: {
     flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', alignItems: 'center', justifyContent: 'center',

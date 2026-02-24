@@ -8,6 +8,7 @@ import {
   Platform,
   Alert,
   ActivityIndicator,
+  Modal,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { MaterialIcons, MaterialCommunityIcons, Ionicons } from '@expo/vector-icons';
@@ -17,8 +18,10 @@ import Animated, { FadeInDown, FadeInUp } from 'react-native-reanimated';
 import * as ImagePicker from 'expo-image-picker';
 import * as Haptics from 'expo-haptics';
 import { Colors } from '@/constants/colors';
-import { useFitness, VideoAnalysis, MuscleActivation } from '@/context/FitnessContext';
+import { useFitness, VideoAnalysis, MuscleActivation, ReferenceVideo } from '@/context/FitnessContext';
 import { ProgressRing } from '@/components/ProgressRing';
+import { usePoseDetection } from '@/hooks/usePoseDetection';
+import { extractKeypointsFromVideo } from '@/utils/extractVideoKeypoints';
 
 const EXERCISE_OPTIONS = [
   { id: 'squat', nameKo: '바벨 스쿼트' },
@@ -210,11 +213,98 @@ const cardStyles = StyleSheet.create({
 
 export default function AnalysisScreen() {
   const insets = useSafeAreaInsets();
-  const { videoAnalyses, addVideoAnalysis, updateVideoAnalysis, exercises } = useFitness();
+  const {
+    videoAnalyses, addVideoAnalysis, updateVideoAnalysis, exercises,
+    referenceVideos, addReferenceVideo, updateReferenceVideo, deleteReferenceVideo, setDefaultReference,
+  } = useFitness();
+  const { isModelLoaded, detectFromBase64 } = usePoseDetection();
   const [showPicker, setShowPicker] = useState(false);
   const [selectedExercise, setSelectedExercise] = useState<string | null>(null);
+  const [refModalExercise, setRefModalExercise] = useState<string | null>(null);
+  const [refProcessing, setRefProcessing] = useState(false);
   const webTopInset = Platform.OS === 'web' ? 67 : 0;
   const topPad = Math.max(insets.top, webTopInset);
+
+  const refExercises = EXERCISE_OPTIONS.filter(e => e.id !== 'other');
+
+  const getRefsForExercise = (exerciseId: string) =>
+    referenceVideos.filter(r => r.exerciseId === exerciseId);
+
+  const getDefaultRef = (exerciseId: string) =>
+    referenceVideos.find(r => r.exerciseId === exerciseId && r.isDefault && r.processingStatus === 'ready');
+
+  const pickReferenceVideo = useCallback(async (exerciseId: string) => {
+    try {
+      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) {
+        Alert.alert('권한 필요', '미디어 라이브러리 접근 권한이 필요합니다.');
+        return;
+      }
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['videos'],
+        quality: 0.7,
+      });
+
+      if (!result.canceled && result.assets?.[0]) {
+        const asset = result.assets[0];
+        const duration = asset.duration ? asset.duration / 1000 : 30;
+        const exerciseName = EXERCISE_OPTIONS.find(e => e.id === exerciseId)?.nameKo || '운동';
+        const id = Date.now().toString() + Math.random().toString(36).substr(2, 9);
+        const hasDefault = referenceVideos.some(r => r.exerciseId === exerciseId && r.isDefault);
+
+        const ref: ReferenceVideo = {
+          id,
+          exerciseId,
+          exerciseName,
+          videoUri: asset.uri,
+          createdAt: new Date().toISOString(),
+          duration,
+          keypointFrames: [],
+          processingStatus: 'processing',
+          processingProgress: 0,
+          frameCount: 0,
+          isDefault: !hasDefault,
+        };
+
+        addReferenceVideo(ref);
+        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+        setRefProcessing(true);
+
+        // Extract keypoints in background
+        try {
+          const frames = await extractKeypointsFromVideo(
+            asset.uri,
+            duration,
+            detectFromBase64,
+            (progress) => updateReferenceVideo(id, { processingProgress: progress }),
+          );
+
+          updateReferenceVideo(id, {
+            keypointFrames: frames,
+            processingStatus: frames.length > 0 ? 'ready' : 'failed',
+            processingProgress: 1,
+            frameCount: frames.length,
+          });
+
+          if (frames.length > 0) {
+            Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+          } else {
+            Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+          }
+        } catch {
+          updateReferenceVideo(id, {
+            processingStatus: 'failed',
+            processingProgress: 1,
+          });
+          Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+        }
+        setRefProcessing(false);
+      }
+    } catch (e) {
+      console.error('Reference video pick error:', e);
+      setRefProcessing(false);
+    }
+  }, [referenceVideos, addReferenceVideo, updateReferenceVideo, detectFromBase64]);
 
   const pickVideo = useCallback(async (source: 'camera' | 'library') => {
     try {
@@ -396,6 +486,154 @@ export default function AnalysisScreen() {
           </Animated.View>
         )}
 
+        {/* Reference Videos Section */}
+        <Animated.View entering={FadeInDown.delay(150).duration(400)}>
+          <Text style={styles.sectionTitle}>레퍼런스 영상</Text>
+          <Text style={styles.refSubtitle}>각 운동의 모범 자세 영상을 등록하세요</Text>
+
+          <View style={styles.refGrid}>
+            {refExercises.map(ex => {
+              const defaultRef = getDefaultRef(ex.id);
+              const refs = getRefsForExercise(ex.id);
+              const processingRef = refs.find(r => r.processingStatus === 'processing');
+              return (
+                <Pressable
+                  key={ex.id}
+                  onPress={() => setRefModalExercise(ex.id)}
+                  style={({ pressed }) => [styles.refCard, pressed && { opacity: 0.85 }]}
+                >
+                  <MaterialIcons name="fitness-center" size={22} color={Colors.primary} />
+                  <Text style={styles.refCardName} numberOfLines={1}>{ex.nameKo}</Text>
+                  {processingRef ? (
+                    <View style={styles.refStatusRow}>
+                      <ActivityIndicator size="small" color={Colors.primary} />
+                      <Text style={styles.refStatusProcessing}>
+                        {Math.round((processingRef.processingProgress || 0) * 100)}%
+                      </Text>
+                    </View>
+                  ) : defaultRef ? (
+                    <View style={styles.refStatusRow}>
+                      <MaterialIcons name="check-circle" size={16} color={Colors.formGood} />
+                      <Text style={styles.refStatusReady}>{defaultRef.frameCount}프레임</Text>
+                    </View>
+                  ) : (
+                    <Text style={styles.refStatusMissing}>미등록</Text>
+                  )}
+                </Pressable>
+              );
+            })}
+          </View>
+        </Animated.View>
+
+        {/* Reference Video Management Modal */}
+        <Modal
+          visible={refModalExercise !== null}
+          transparent
+          animationType="slide"
+          onRequestClose={() => setRefModalExercise(null)}
+        >
+          <View style={styles.modalOverlay}>
+            <View style={styles.modalContent}>
+              <View style={styles.modalHeader}>
+                <Text style={styles.modalTitle}>
+                  {EXERCISE_OPTIONS.find(e => e.id === refModalExercise)?.nameKo || '운동'} 레퍼런스
+                </Text>
+                <Pressable onPress={() => setRefModalExercise(null)} style={styles.modalClose}>
+                  <Ionicons name="close" size={22} color={Colors.textSecondary} />
+                </Pressable>
+              </View>
+
+              <ScrollView style={styles.modalScroll}>
+                {refModalExercise && getRefsForExercise(refModalExercise).length === 0 && (
+                  <View style={styles.modalEmpty}>
+                    <MaterialCommunityIcons name="video-off-outline" size={36} color={Colors.textTertiary} />
+                    <Text style={styles.modalEmptyText}>등록된 레퍼런스 영상이 없습니다</Text>
+                  </View>
+                )}
+
+                {refModalExercise && getRefsForExercise(refModalExercise).map(ref => (
+                  <View key={ref.id} style={[styles.refItem, ref.isDefault && styles.refItemDefault]}>
+                    <View style={styles.refItemHeader}>
+                      <View style={{ flex: 1 }}>
+                        <Text style={styles.refItemDate}>
+                          {new Date(ref.createdAt).toLocaleDateString('ko-KR', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                        </Text>
+                        <Text style={styles.refItemStatus}>
+                          {ref.processingStatus === 'processing'
+                            ? `처리 중... ${Math.round(ref.processingProgress * 100)}%`
+                            : ref.processingStatus === 'ready'
+                            ? `${ref.frameCount}프레임 추출 완료`
+                            : '처리 실패'}
+                        </Text>
+                      </View>
+                      {ref.isDefault && (
+                        <View style={styles.defaultBadge}>
+                          <Text style={styles.defaultBadgeText}>기본</Text>
+                        </View>
+                      )}
+                    </View>
+
+                    {ref.processingStatus === 'processing' && (
+                      <View style={styles.refProgressBar}>
+                        <View style={[styles.refProgressFill, { width: `${ref.processingProgress * 100}%` }]} />
+                      </View>
+                    )}
+
+                    <View style={styles.refItemActions}>
+                      {!ref.isDefault && ref.processingStatus === 'ready' && (
+                        <Pressable
+                          onPress={() => {
+                            setDefaultReference(refModalExercise!, ref.id);
+                            Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                          }}
+                          style={styles.refActionBtn}
+                        >
+                          <MaterialIcons name="star-outline" size={16} color={Colors.primary} />
+                          <Text style={styles.refActionText}>기본으로 설정</Text>
+                        </Pressable>
+                      )}
+                      <Pressable
+                        onPress={() => {
+                          Alert.alert('삭제 확인', '이 레퍼런스 영상을 삭제하시겠습니까?', [
+                            { text: '취소', style: 'cancel' },
+                            {
+                              text: '삭제', style: 'destructive', onPress: () => {
+                                deleteReferenceVideo(ref.id);
+                                Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+                              }
+                            },
+                          ]);
+                        }}
+                        style={styles.refActionBtn}
+                      >
+                        <MaterialIcons name="delete-outline" size={16} color={Colors.formDanger} />
+                        <Text style={[styles.refActionText, { color: Colors.formDanger }]}>삭제</Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                ))}
+              </ScrollView>
+
+              <Pressable
+                onPress={() => refModalExercise && pickReferenceVideo(refModalExercise)}
+                disabled={refProcessing}
+                style={({ pressed }) => [styles.modalUploadBtn, pressed && { opacity: 0.85 }, refProcessing && { opacity: 0.5 }]}
+              >
+                <LinearGradient colors={[Colors.primary, Colors.primaryDim]} style={styles.modalUploadGrad}>
+                  {refProcessing ? (
+                    <ActivityIndicator size="small" color={Colors.textInverse} />
+                  ) : (
+                    <MaterialCommunityIcons name="video-plus" size={20} color={Colors.textInverse} />
+                  )}
+                  <Text style={styles.modalUploadText}>
+                    {refProcessing ? '처리 중...' : '레퍼런스 영상 추가'}
+                  </Text>
+                </LinearGradient>
+              </Pressable>
+            </View>
+          </View>
+        </Modal>
+
         {completedAnalyses.length > 0 && (
           <Animated.View entering={FadeInDown.delay(200).duration(400)} style={styles.statsRow}>
             <View style={styles.statCard}>
@@ -498,4 +736,63 @@ const styles = StyleSheet.create({
   emptyState: { alignItems: 'center', paddingVertical: 48, gap: 12 },
   emptyTitle: { fontSize: 17, fontWeight: '600' as const, color: Colors.textSecondary },
   emptyDesc: { fontSize: 13, color: Colors.textTertiary, textAlign: 'center', lineHeight: 20 },
+
+  // Reference video styles
+  refSubtitle: { fontSize: 13, color: Colors.textTertiary, marginBottom: 12, marginTop: -4 },
+  refGrid: {
+    flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginBottom: 20,
+  },
+  refCard: {
+    width: '47%' as any, backgroundColor: Colors.bgCard, borderRadius: 14, padding: 14,
+    borderWidth: 1, borderColor: Colors.border, gap: 6,
+  },
+  refCardName: { fontSize: 14, fontWeight: '600' as const, color: Colors.textPrimary },
+  refStatusRow: { flexDirection: 'row', alignItems: 'center', gap: 4 },
+  refStatusReady: { fontSize: 11, color: Colors.formGood, fontWeight: '500' as const },
+  refStatusProcessing: { fontSize: 11, color: Colors.primary, fontWeight: '500' as const },
+  refStatusMissing: { fontSize: 12, color: Colors.textTertiary },
+
+  // Modal styles
+  modalOverlay: {
+    flex: 1, backgroundColor: 'rgba(0,0,0,0.5)',
+    justifyContent: 'flex-end',
+  },
+  modalContent: {
+    backgroundColor: Colors.bg, borderTopLeftRadius: 20, borderTopRightRadius: 20,
+    maxHeight: '70%', paddingBottom: Platform.OS === 'web' ? 24 : 34,
+  },
+  modalHeader: {
+    flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center',
+    padding: 18, borderBottomWidth: 1, borderBottomColor: Colors.border,
+  },
+  modalTitle: { fontSize: 18, fontWeight: '700' as const, color: Colors.textPrimary },
+  modalClose: { padding: 4 },
+  modalScroll: { paddingHorizontal: 18, paddingTop: 12, maxHeight: 300 },
+  modalEmpty: { alignItems: 'center', paddingVertical: 32, gap: 8 },
+  modalEmptyText: { fontSize: 14, color: Colors.textTertiary },
+
+  refItem: {
+    backgroundColor: Colors.bgCard, borderRadius: 12, padding: 14,
+    borderWidth: 1, borderColor: Colors.border, marginBottom: 10,
+  },
+  refItemDefault: { borderColor: Colors.primary + '50' },
+  refItemHeader: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  refItemDate: { fontSize: 13, fontWeight: '600' as const, color: Colors.textPrimary },
+  refItemStatus: { fontSize: 12, color: Colors.textSecondary, marginTop: 2 },
+  defaultBadge: {
+    backgroundColor: Colors.primary + '20', paddingHorizontal: 8, paddingVertical: 3, borderRadius: 6,
+  },
+  defaultBadgeText: { fontSize: 11, fontWeight: '600' as const, color: Colors.primary },
+  refProgressBar: { height: 3, backgroundColor: Colors.bgCardHover, borderRadius: 2, marginTop: 8 },
+  refProgressFill: { height: '100%', backgroundColor: Colors.primary, borderRadius: 2 },
+  refItemActions: { flexDirection: 'row', gap: 12, marginTop: 10 },
+  refActionBtn: { flexDirection: 'row', alignItems: 'center', gap: 4 },
+  refActionText: { fontSize: 12, fontWeight: '500' as const, color: Colors.primary },
+
+  modalUploadBtn: { marginHorizontal: 18, marginTop: 12 },
+  modalUploadGrad: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'center',
+    paddingVertical: 14, borderRadius: 12, gap: 8,
+  },
+  modalUploadText: { fontSize: 15, fontWeight: '600' as const, color: Colors.textInverse },
 });

@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, useMemo, ReactNode, useCallback } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { sanitizeName, validateNumber, filterAllowedValues } from '@/utils/validate';
 
 export interface CalibrationData {
   height: number;
@@ -10,6 +11,27 @@ export interface CalibrationData {
   targetSquatROM: number;
   cameraDistance: number;
   calibratedAt: string;
+  skippedSteps?: number[];
+  detectionQuality?: 'full' | 'partial';
+}
+
+export interface KeypointFrame {
+  timestamp: number;
+  keypoints: { name: string; x: number; y: number; score: number }[];
+}
+
+export interface ReferenceVideo {
+  id: string;
+  exerciseId: string;
+  exerciseName: string;
+  videoUri: string;
+  createdAt: string;
+  duration: number;
+  keypointFrames: KeypointFrame[];
+  processingStatus: 'processing' | 'ready' | 'failed';
+  processingProgress: number;
+  frameCount: number;
+  isDefault: boolean;
 }
 
 export interface MuscleActivation {
@@ -167,11 +189,30 @@ interface FitnessContextValue {
   addVideoAnalysis: (a: VideoAnalysis) => void;
   updateVideoAnalysis: (id: string, updates: Partial<VideoAnalysis>) => void;
   getVideoAnalysis: (id: string) => VideoAnalysis | undefined;
+  referenceVideos: ReferenceVideo[];
+  addReferenceVideo: (r: ReferenceVideo) => void;
+  updateReferenceVideo: (id: string, updates: Partial<ReferenceVideo>) => void;
+  deleteReferenceVideo: (id: string) => void;
+  getDefaultReferenceForExercise: (exerciseId: string) => ReferenceVideo | undefined;
+  setDefaultReference: (exerciseId: string, referenceId: string) => void;
 }
 
 const FitnessContext = createContext<FitnessContextValue | null>(null);
 
 import { PROGRAMS } from '@/constants/programs';
+
+const STORAGE_KEYS = {
+  profile: '@formcoach/profile',
+  sessions: '@formcoach/sessions',
+  analyses: '@formcoach/analyses',
+  activeProgram: '@formcoach/activeProgram',
+  customPrograms: '@formcoach/customPrograms',
+  referenceVideos: '@formcoach/referenceVideos',
+} as const;
+
+const ALLOWED_GOALS = ['hypertrophy', 'diet', 'posture', 'rehab'] as const;
+const ALLOWED_CONCERNS = ['knee', 'back', 'shoulder', 'none'] as const;
+const ALLOWED_LEVELS = ['beginner', 'intermediate', 'advanced'] as const;
 
 const EXERCISES: ExerciseTemplate[] = [
   {
@@ -358,6 +399,7 @@ export function FitnessProvider({ children }: { children: ReactNode }) {
   const [videoAnalyses, setVideoAnalyses] = useState<VideoAnalysis[]>([]);
   const [activeProgram, setActiveProgramState] = useState<ActiveProgram | null>(null);
   const [customPrograms, setCustomPrograms] = useState<WorkoutProgram[]>([]);
+  const [referenceVideos, setReferenceVideos] = useState<ReferenceVideo[]>([]);
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
@@ -366,36 +408,55 @@ export function FitnessProvider({ children }: { children: ReactNode }) {
 
   const loadData = async () => {
     try {
-      const [profileStr, sessionsStr, analysesStr, programStr, customProgramsStr] = await Promise.all([
-        AsyncStorage.getItem('fc_profile'),
-        AsyncStorage.getItem('fc_sessions'),
-        AsyncStorage.getItem('fc_video_analyses'),
-        AsyncStorage.getItem('fc_active_program'),
-        AsyncStorage.getItem('fc_custom_programs'),
+      const [profileStr, sessionsStr, analysesStr, programStr, customProgramsStr, refVideosStr] = await Promise.all([
+        AsyncStorage.getItem(STORAGE_KEYS.profile),
+        AsyncStorage.getItem(STORAGE_KEYS.sessions),
+        AsyncStorage.getItem(STORAGE_KEYS.analyses),
+        AsyncStorage.getItem(STORAGE_KEYS.activeProgram),
+        AsyncStorage.getItem(STORAGE_KEYS.customPrograms),
+        AsyncStorage.getItem(STORAGE_KEYS.referenceVideos),
       ]);
       if (profileStr) setProfileState(JSON.parse(profileStr));
       if (sessionsStr) setSessions(JSON.parse(sessionsStr));
       if (analysesStr) setVideoAnalyses(JSON.parse(analysesStr));
       if (programStr) setActiveProgramState(JSON.parse(programStr));
       if (customProgramsStr) setCustomPrograms(JSON.parse(customProgramsStr));
+      if (refVideosStr) setReferenceVideos(JSON.parse(refVideosStr));
     } catch (e) {
-      console.error('Failed to load data:', e);
+      if (__DEV__) console.error('Failed to load data:', e);
     } finally {
       setIsLoading(false);
     }
   };
 
   const setProfile = useCallback(async (p: UserProfile) => {
-    setProfileState(p);
-    await AsyncStorage.setItem('fc_profile', JSON.stringify(p));
+    try {
+      const validated: UserProfile = {
+        ...p,
+        name: sanitizeName(p.name || ''),
+        fitnessLevel: ALLOWED_LEVELS.includes(p.fitnessLevel) ? p.fitnessLevel : 'beginner',
+        goals: filterAllowedValues(p.goals, [...ALLOWED_GOALS]),
+        concerns: filterAllowedValues(p.concerns, [...ALLOWED_CONCERNS]),
+      };
+      setProfileState(validated);
+      await AsyncStorage.setItem(STORAGE_KEYS.profile, JSON.stringify(validated));
+    } catch (e) {
+      if (__DEV__) console.error('Failed to save profile:', e);
+    }
   }, []);
 
   const addSession = useCallback(async (s: WorkoutSession) => {
-    setSessions(prev => {
-      const updated = [s, ...prev];
-      AsyncStorage.setItem('fc_sessions', JSON.stringify(updated));
-      return updated;
-    });
+    try {
+      setSessions(prev => {
+        const updated = [s, ...prev];
+        AsyncStorage.setItem(STORAGE_KEYS.sessions, JSON.stringify(updated)).catch(e => {
+          if (__DEV__) console.error('Failed to save sessions:', e);
+        });
+        return updated;
+      });
+    } catch (e) {
+      if (__DEV__) console.error('Failed to add session:', e);
+    }
   }, []);
 
   const getSession = useCallback((id: string) => {
@@ -403,61 +464,158 @@ export function FitnessProvider({ children }: { children: ReactNode }) {
   }, [sessions]);
 
   const addVideoAnalysis = useCallback(async (a: VideoAnalysis) => {
-    setVideoAnalyses(prev => {
-      const updated = [a, ...prev];
-      AsyncStorage.setItem('fc_video_analyses', JSON.stringify(updated));
-      return updated;
-    });
+    try {
+      setVideoAnalyses(prev => {
+        const updated = [a, ...prev];
+        AsyncStorage.setItem(STORAGE_KEYS.analyses, JSON.stringify(updated)).catch(e => {
+          if (__DEV__) console.error('Failed to save analyses:', e);
+        });
+        return updated;
+      });
+    } catch (e) {
+      if (__DEV__) console.error('Failed to add analysis:', e);
+    }
   }, []);
 
   const updateVideoAnalysis = useCallback(async (id: string, updates: Partial<VideoAnalysis>) => {
-    setVideoAnalyses(prev => {
-      const updated = prev.map(a => a.id === id ? { ...a, ...updates } : a);
-      AsyncStorage.setItem('fc_video_analyses', JSON.stringify(updated));
-      return updated;
-    });
+    try {
+      setVideoAnalyses(prev => {
+        const updated = prev.map(a => a.id === id ? { ...a, ...updates } : a);
+        AsyncStorage.setItem(STORAGE_KEYS.analyses, JSON.stringify(updated)).catch(e => {
+          if (__DEV__) console.error('Failed to save analyses:', e);
+        });
+        return updated;
+      });
+    } catch (e) {
+      if (__DEV__) console.error('Failed to update analysis:', e);
+    }
   }, []);
 
   const getVideoAnalysis = useCallback((id: string) => {
     return videoAnalyses.find(a => a.id === id);
   }, [videoAnalyses]);
 
+  const addReferenceVideo = useCallback(async (r: ReferenceVideo) => {
+    try {
+      setReferenceVideos(prev => {
+        const updated = [r, ...prev];
+        AsyncStorage.setItem(STORAGE_KEYS.referenceVideos, JSON.stringify(updated)).catch(e => {
+          if (__DEV__) console.error('Failed to save reference videos:', e);
+        });
+        return updated;
+      });
+    } catch (e) {
+      if (__DEV__) console.error('Failed to add reference video:', e);
+    }
+  }, []);
+
+  const updateReferenceVideo = useCallback(async (id: string, updates: Partial<ReferenceVideo>) => {
+    try {
+      setReferenceVideos(prev => {
+        const updated = prev.map(r => r.id === id ? { ...r, ...updates } : r);
+        AsyncStorage.setItem(STORAGE_KEYS.referenceVideos, JSON.stringify(updated)).catch(e => {
+          if (__DEV__) console.error('Failed to save reference videos:', e);
+        });
+        return updated;
+      });
+    } catch (e) {
+      if (__DEV__) console.error('Failed to update reference video:', e);
+    }
+  }, []);
+
+  const deleteReferenceVideo = useCallback(async (id: string) => {
+    try {
+      setReferenceVideos(prev => {
+        const updated = prev.filter(r => r.id !== id);
+        AsyncStorage.setItem(STORAGE_KEYS.referenceVideos, JSON.stringify(updated)).catch(e => {
+          if (__DEV__) console.error('Failed to save reference videos:', e);
+        });
+        return updated;
+      });
+    } catch (e) {
+      if (__DEV__) console.error('Failed to delete reference video:', e);
+    }
+  }, []);
+
+  const getDefaultReferenceForExercise = useCallback((exerciseId: string) => {
+    return referenceVideos.find(r => r.exerciseId === exerciseId && r.isDefault && r.processingStatus === 'ready');
+  }, [referenceVideos]);
+
+  const setDefaultReference = useCallback(async (exerciseId: string, referenceId: string) => {
+    try {
+      setReferenceVideos(prev => {
+        const updated = prev.map(r => ({
+          ...r,
+          isDefault: r.exerciseId === exerciseId ? r.id === referenceId : r.isDefault,
+        }));
+        AsyncStorage.setItem(STORAGE_KEYS.referenceVideos, JSON.stringify(updated)).catch(e => {
+          if (__DEV__) console.error('Failed to save reference videos:', e);
+        });
+        return updated;
+      });
+    } catch (e) {
+      if (__DEV__) console.error('Failed to set default reference:', e);
+    }
+  }, []);
+
   const addCustomProgram = useCallback(async (p: WorkoutProgram) => {
-    setCustomPrograms(prev => {
-      const updated = [...prev, p];
-      AsyncStorage.setItem('fc_custom_programs', JSON.stringify(updated));
-      return updated;
-    });
+    try {
+      setCustomPrograms(prev => {
+        const updated = [...prev, p];
+        AsyncStorage.setItem(STORAGE_KEYS.customPrograms, JSON.stringify(updated)).catch(e => {
+          if (__DEV__) console.error('Failed to save custom programs:', e);
+        });
+        return updated;
+      });
+    } catch (e) {
+      if (__DEV__) console.error('Failed to add custom program:', e);
+    }
   }, []);
 
   const deleteCustomProgram = useCallback(async (id: string) => {
-    setCustomPrograms(prev => {
-      const updated = prev.filter(p => p.id !== id);
-      AsyncStorage.setItem('fc_custom_programs', JSON.stringify(updated));
-      return updated;
-    });
+    try {
+      setCustomPrograms(prev => {
+        const updated = prev.filter(p => p.id !== id);
+        AsyncStorage.setItem(STORAGE_KEYS.customPrograms, JSON.stringify(updated)).catch(e => {
+          if (__DEV__) console.error('Failed to save custom programs:', e);
+        });
+        return updated;
+      });
+    } catch (e) {
+      if (__DEV__) console.error('Failed to delete custom program:', e);
+    }
   }, []);
 
   const allPrograms = useMemo(() => [...PROGRAMS, ...customPrograms], [customPrograms]);
 
   const setActiveProgram = useCallback(async (p: ActiveProgram | null) => {
-    setActiveProgramState(p);
-    if (p) {
-      await AsyncStorage.setItem('fc_active_program', JSON.stringify(p));
-    } else {
-      await AsyncStorage.removeItem('fc_active_program');
+    try {
+      setActiveProgramState(p);
+      if (p) {
+        await AsyncStorage.setItem(STORAGE_KEYS.activeProgram, JSON.stringify(p));
+      } else {
+        await AsyncStorage.removeItem(STORAGE_KEYS.activeProgram);
+      }
+    } catch (e) {
+      if (__DEV__) console.error('Failed to save active program:', e);
     }
   }, []);
 
   const completeDay = useCallback(async (dayLabel: string) => {
-    setActiveProgramState(prev => {
-      if (!prev) return prev;
-      const key = `${prev.currentWeek}_${dayLabel}`;
-      if (prev.completedDays.includes(key)) return prev;
-      const updated = { ...prev, completedDays: [...prev.completedDays, key] };
-      AsyncStorage.setItem('fc_active_program', JSON.stringify(updated));
-      return updated;
-    });
+    try {
+      setActiveProgramState(prev => {
+        if (!prev) return prev;
+        const key = `${prev.currentWeek}_${dayLabel}`;
+        if (prev.completedDays.includes(key)) return prev;
+        const updated = { ...prev, completedDays: [...prev.completedDays, key] };
+        AsyncStorage.setItem(STORAGE_KEYS.activeProgram, JSON.stringify(updated)).catch(e => {
+          if (__DEV__) console.error('Failed to save completed day:', e);
+        });
+        return updated;
+      });
+    } catch (e) {
+      if (__DEV__) console.error('Failed to complete day:', e);
+    }
   }, []);
 
   const hasOnboarded = useMemo(() => {
@@ -544,7 +702,13 @@ export function FitnessProvider({ children }: { children: ReactNode }) {
     addVideoAnalysis,
     updateVideoAnalysis,
     getVideoAnalysis,
-  }), [profile, setProfile, sessions, addSession, getSession, isLoading, streak, weeklyStats, hasOnboarded, videoAnalyses, addVideoAnalysis, updateVideoAnalysis, getVideoAnalysis, activeProgram, setActiveProgram, completeDay, allPrograms, addCustomProgram, deleteCustomProgram]);
+    referenceVideos,
+    addReferenceVideo,
+    updateReferenceVideo,
+    deleteReferenceVideo,
+    getDefaultReferenceForExercise,
+    setDefaultReference,
+  }), [profile, setProfile, sessions, addSession, getSession, isLoading, streak, weeklyStats, hasOnboarded, videoAnalyses, addVideoAnalysis, updateVideoAnalysis, getVideoAnalysis, activeProgram, setActiveProgram, completeDay, allPrograms, addCustomProgram, deleteCustomProgram, referenceVideos, addReferenceVideo, updateReferenceVideo, deleteReferenceVideo, getDefaultReferenceForExercise, setDefaultReference]);
 
   return (
     <FitnessContext.Provider value={value}>

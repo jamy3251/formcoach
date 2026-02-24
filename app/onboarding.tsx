@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   View,
   Text,
@@ -7,6 +7,8 @@ import {
   Platform,
   Dimensions,
   FlatList,
+  TextInput,
+  BackHandler,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { router } from 'expo-router';
@@ -16,6 +18,7 @@ import Animated, { FadeIn, FadeInDown, FadeInRight, SlideInRight } from 'react-n
 import * as Haptics from 'expo-haptics';
 import { Colors } from '@/constants/colors';
 import { useFitness, UserProfile } from '@/context/FitnessContext';
+import { sanitizeName } from '@/utils/validate';
 
 const { width: SCREEN_W } = Dimensions.get('window');
 
@@ -52,6 +55,11 @@ export default function OnboardingScreen() {
   const webTopInset = Platform.OS === 'web' ? 67 : 0;
   const topPad = Math.max(insets.top, webTopInset);
   const bottomPad = Math.max(insets.bottom, Platform.OS === 'web' ? 34 : 16);
+
+  useEffect(() => {
+    const handler = BackHandler.addEventListener('hardwareBackPress', () => true);
+    return () => handler.remove();
+  }, []);
 
   const progress = {
     welcome: 0,
@@ -93,7 +101,7 @@ export default function OnboardingScreen() {
   const completeOnboarding = async () => {
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     const profile: UserProfile = {
-      name: '사용자',
+      name: name.trim() || '사용자',
       fitnessLevel: level,
       goals: selectedGoals,
       concerns: selectedConcerns,
@@ -121,6 +129,19 @@ export default function OnboardingScreen() {
             <Text style={styles.welcomeSubtitle}>
               실시간 자세 분석으로{'\n'}안전하고 효과적인 운동을
             </Text>
+            <View style={styles.nameInputWrap}>
+              <Text style={styles.nameLabel}>이름 (닉네임)</Text>
+              <TextInput
+                style={styles.nameInput}
+                value={name}
+                onChangeText={(text) => setName(sanitizeName(text))}
+                placeholder="이름을 입력하세요"
+                placeholderTextColor={Colors.textTertiary}
+                maxLength={50}
+                accessibilityLabel="이름 입력"
+                accessibilityHint="온보딩에 사용할 이름을 입력합니다"
+              />
+            </View>
             <View style={styles.featureList}>
               {[
                 { icon: 'videocam', text: '카메라 기반 실시간 자세 분석' },
@@ -148,6 +169,8 @@ export default function OnboardingScreen() {
                 <Animated.View key={g.id} entering={FadeInDown.delay(i * 80).duration(300)}>
                   <Pressable
                     onPress={() => toggleGoal(g.id)}
+                    accessibilityLabel={g.label}
+                    accessibilityRole="button"
                     style={[
                       styles.goalCard,
                       selectedGoals.includes(g.id) && styles.goalCardActive,
@@ -182,6 +205,8 @@ export default function OnboardingScreen() {
                 <Animated.View key={c.id} entering={FadeInDown.delay(i * 80).duration(300)}>
                   <Pressable
                     onPress={() => toggleConcern(c.id)}
+                    accessibilityLabel={c.label}
+                    accessibilityRole="button"
                     style={[
                       styles.concernRow,
                       selectedConcerns.includes(c.id) && styles.concernRowActive,
@@ -223,6 +248,8 @@ export default function OnboardingScreen() {
                       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
                       setLevel(l.key);
                     }}
+                    accessibilityLabel={l.label}
+                    accessibilityRole="button"
                     style={[
                       styles.levelCard,
                       level === l.key && styles.levelCardActive,
@@ -335,6 +362,8 @@ export default function OnboardingScreen() {
         {step === 'done' ? (
           <Pressable
             onPress={completeOnboarding}
+            accessibilityLabel="캘리브레이션 시작"
+            accessibilityRole="button"
             style={({ pressed }) => [pressed && { opacity: 0.9, transform: [{ scale: 0.98 }] }]}
           >
             <LinearGradient
@@ -349,6 +378,8 @@ export default function OnboardingScreen() {
           <Pressable
             onPress={nextStep}
             disabled={!canProceed()}
+            accessibilityLabel="다음 단계"
+            accessibilityRole="button"
             style={({ pressed }) => [pressed && canProceed() && { opacity: 0.9, transform: [{ scale: 0.98 }] }]}
           >
             <LinearGradient
@@ -422,6 +453,26 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     lineHeight: 24,
     marginBottom: 36,
+  },
+  nameInputWrap: {
+    width: '100%',
+    marginBottom: 24,
+  },
+  nameLabel: {
+    fontSize: 13,
+    fontWeight: '600' as const,
+    color: Colors.textSecondary,
+    marginBottom: 8,
+  },
+  nameInput: {
+    backgroundColor: Colors.bgCard,
+    borderRadius: 12,
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+    fontSize: 16,
+    color: Colors.textPrimary,
+    borderWidth: 1,
+    borderColor: Colors.border,
   },
   featureList: {
     gap: 16,

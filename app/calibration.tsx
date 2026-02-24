@@ -14,10 +14,35 @@ import { LinearGradient } from 'expo-linear-gradient';
 import Animated, { FadeIn, FadeInRight, FadeInUp, useSharedValue, useAnimatedStyle, withTiming, withRepeat, withSequence, Easing } from 'react-native-reanimated';
 import * as Haptics from 'expo-haptics';
 import Svg, { Line, Circle as SvgCircle, Rect, Text as SvgText } from 'react-native-svg';
+import { CameraView, useCameraPermissions } from 'expo-camera';
 import { Colors } from '@/constants/colors';
 import { useFitness, CalibrationData } from '@/context/FitnessContext';
+import { usePoseDetection, type DetectedKeypoint } from '@/hooks/usePoseDetection';
 
 const { width: SCREEN_W } = Dimensions.get('window');
+
+// ─── Pure math helpers (component-external) ───────────────────────────────────
+
+function dist(a: { x: number; y: number }, b: { x: number; y: number }): number {
+  return Math.sqrt((a.x - b.x) ** 2 + (a.y - b.y) ** 2);
+}
+
+function angleBetweenPoints(
+  a: { x: number; y: number },
+  vertex: { x: number; y: number },
+  c: { x: number; y: number },
+): number {
+  const abx = a.x - vertex.x;
+  const aby = a.y - vertex.y;
+  const cbx = c.x - vertex.x;
+  const cby = c.y - vertex.y;
+  const dot = abx * cbx + aby * cby;
+  const mag = Math.sqrt(abx ** 2 + aby ** 2) * Math.sqrt(cbx ** 2 + cby ** 2);
+  if (mag < 1e-10) return 0;
+  return (Math.acos(Math.max(-1, Math.min(1, dot / mag))) * 180) / Math.PI;
+}
+
+// ─── Step definitions ─────────────────────────────────────────────────────────
 
 const STEPS = [
   {
@@ -82,119 +107,84 @@ const STEPS = [
   },
 ];
 
-interface JointPosition {
-  x: number;
-  y: number;
-  label: string;
-  detected: boolean;
+// ─── Types ────────────────────────────────────────────────────────────────────
+
+interface CalibrationMeasurements {
+  height?: number;
+  armSpan?: number;
+  squat1?: number;
+  squat2?: number;
+  squatConsistency?: number;
+  shoulderFlexion?: number;
+  hipFlexion?: number;
 }
 
-function getSkeletonForStep(step: number, progress: number): JointPosition[] {
-  const cx = 140;
-  const baseY = 40;
-  const base: JointPosition[] = [];
-
-  switch (step) {
-    case 0:
-      base.push({ x: cx, y: baseY, label: '머리', detected: progress > 0.15 });
-      base.push({ x: cx - 30, y: baseY + 50, label: '왼어깨', detected: progress > 0.25 });
-      base.push({ x: cx + 30, y: baseY + 50, label: '오른어깨', detected: progress > 0.25 });
-      base.push({ x: cx - 35, y: baseY + 90, label: '왼팔꿈치', detected: progress > 0.35 });
-      base.push({ x: cx + 35, y: baseY + 90, label: '오른팔꿈치', detected: progress > 0.35 });
-      base.push({ x: cx - 20, y: baseY + 110, label: '왼골반', detected: progress > 0.45 });
-      base.push({ x: cx + 20, y: baseY + 110, label: '오른골반', detected: progress > 0.45 });
-      base.push({ x: cx - 25, y: baseY + 160, label: '왼무릎', detected: progress > 0.6 });
-      base.push({ x: cx + 25, y: baseY + 160, label: '오른무릎', detected: progress > 0.6 });
-      base.push({ x: cx - 25, y: baseY + 210, label: '왼발목', detected: progress > 0.75 });
-      base.push({ x: cx + 25, y: baseY + 210, label: '오른발목', detected: progress > 0.75 });
-      break;
-    case 1:
-      base.push({ x: cx, y: baseY, label: '머리', detected: progress > 0.1 });
-      base.push({ x: cx - 30, y: baseY + 50, label: '왼어깨', detected: progress > 0.2 });
-      base.push({ x: cx + 30, y: baseY + 50, label: '오른어깨', detected: progress > 0.2 });
-      base.push({ x: cx - 80, y: baseY + 50, label: '왼팔꿈치', detected: progress > 0.35 });
-      base.push({ x: cx + 80, y: baseY + 50, label: '오른팔꿈치', detected: progress > 0.35 });
-      base.push({ x: cx - 120, y: baseY + 50, label: '왼손', detected: progress > 0.5 });
-      base.push({ x: cx + 120, y: baseY + 50, label: '오른손', detected: progress > 0.5 });
-      base.push({ x: cx - 20, y: baseY + 110, label: '왼골반', detected: progress > 0.6 });
-      base.push({ x: cx + 20, y: baseY + 110, label: '오른골반', detected: progress > 0.6 });
-      break;
-    case 2:
-    case 3:
-      const sqDepth = progress > 0.5 ? 30 : 0;
-      base.push({ x: cx, y: baseY + 10, label: '머리', detected: progress > 0.1 });
-      base.push({ x: cx - 30, y: baseY + 50 + sqDepth, label: '왼어깨', detected: progress > 0.2 });
-      base.push({ x: cx + 30, y: baseY + 50 + sqDepth, label: '오른어깨', detected: progress > 0.2 });
-      base.push({ x: cx - 20, y: baseY + 100 + sqDepth * 1.2, label: '왼골반', detected: progress > 0.35 });
-      base.push({ x: cx + 20, y: baseY + 100 + sqDepth * 1.2, label: '오른골반', detected: progress > 0.35 });
-      base.push({ x: cx - 35, y: baseY + 140 + sqDepth * 0.5, label: '왼무릎', detected: progress > 0.5 });
-      base.push({ x: cx + 35, y: baseY + 140 + sqDepth * 0.5, label: '오른무릎', detected: progress > 0.5 });
-      base.push({ x: cx - 30, y: baseY + 200, label: '왼발목', detected: progress > 0.65 });
-      base.push({ x: cx + 30, y: baseY + 200, label: '오른발목', detected: progress > 0.65 });
-      break;
-    case 4:
-      base.push({ x: cx, y: baseY, label: '머리', detected: progress > 0.1 });
-      base.push({ x: cx - 30, y: baseY + 50, label: '왼어깨', detected: progress > 0.2 });
-      base.push({ x: cx + 30, y: baseY + 50, label: '오른어깨', detected: progress > 0.2 });
-      base.push({ x: cx - 20, y: baseY + 15, label: '왼손', detected: progress > 0.4 });
-      base.push({ x: cx + 20, y: baseY + 15, label: '오른손', detected: progress > 0.4 });
-      base.push({ x: cx - 20, y: baseY + 110, label: '왼골반', detected: progress > 0.55 });
-      base.push({ x: cx + 20, y: baseY + 110, label: '오른골반', detected: progress > 0.55 });
-      break;
-  }
-  return base;
-}
-
-const SKELETON_CONNECTIONS: [number, number][][] = [
-  [[0,1],[0,2],[1,3],[2,4],[1,5],[2,6],[5,7],[6,8],[7,9],[8,10]],
-  [[0,1],[0,2],[1,3],[2,4],[3,5],[4,6],[1,7],[2,8]],
-  [[0,1],[0,2],[1,3],[2,4],[3,5],[4,6],[5,7],[6,8]],
-  [[0,1],[0,2],[1,3],[2,4],[3,5],[4,6],[5,7],[6,8]],
-  [[0,1],[0,2],[1,3],[2,4],[1,5],[2,6]],
+// COCO 17 keypoint connection pairs (MoveNet)
+const COCO_CONNECTIONS: [number, number][] = [
+  [0,1],[0,2],[1,3],[2,4],[5,6],
+  [5,7],[7,9],[6,8],[8,10],
+  [5,11],[6,12],[11,12],
+  [11,13],[13,15],[12,14],[14,16],
 ];
 
-function SkeletonOverlay({ step, progress }: { step: number; progress: number }) {
-  const joints = getSkeletonForStep(step, progress);
-  const connections = SKELETON_CONNECTIONS[step] || [];
-  const detectedJoints = joints.filter(j => j.detected);
-  const detectedCount = detectedJoints.length;
-  const totalCount = joints.length;
+// ─── SkeletonOverlay ──────────────────────────────────────────────────────────
 
+interface SkeletonOverlayProps {
+  step: number;
+  progress: number;
+  realKeypoints?: DetectedKeypoint[] | null;
+}
+
+function SkeletonOverlay({ step, progress, realKeypoints }: SkeletonOverlayProps) {
+  const visibleCount = realKeypoints?.filter(kp => kp.score > 0.3).length ?? 0;
+
+  if (visibleCount >= 5 && realKeypoints) {
+    const pts = realKeypoints.map(kp => ({ x: kp.x * 280, y: kp.y * 260, score: kp.score }));
+    return (
+      <Svg width={280} height={260} style={StyleSheet.absoluteFill}>
+        {COCO_CONNECTIONS.map(([f, t], i) => {
+          const a = pts[f];
+          const b = pts[t];
+          if (!a || !b || a.score < 0.3 || b.score < 0.3) return null;
+          return (
+            <Line
+              key={`rl-${i}`}
+              x1={a.x} y1={a.y} x2={b.x} y2={b.y}
+              stroke={Colors.primary}
+              strokeWidth={2.5}
+              strokeOpacity={0.7}
+            />
+          );
+        })}
+        {pts.map((pt, i) =>
+          pt.score >= 0.3 ? (
+            <React.Fragment key={`rj-${i}`}>
+              <SvgCircle cx={pt.x} cy={pt.y} r={6} fill={Colors.primary} fillOpacity={0.3} />
+              <SvgCircle cx={pt.x} cy={pt.y} r={3.5} fill={Colors.primary} />
+            </React.Fragment>
+          ) : null,
+        )}
+        <SvgText x={10} y={250} fill={Colors.primary} fontSize={11} fontWeight="600">
+          {`${visibleCount}/17 joints`}
+        </SvgText>
+      </Svg>
+    );
+  }
+
+  // No detection — show guidance message
   return (
     <Svg width={280} height={260} style={StyleSheet.absoluteFill}>
-      {connections.map(([from, to], i) => {
-        const fromJ = joints[from];
-        const toJ = joints[to];
-        if (!fromJ?.detected || !toJ?.detected) return null;
-        return (
-          <Line
-            key={`line-${i}`}
-            x1={fromJ.x}
-            y1={fromJ.y}
-            x2={toJ.x}
-            y2={toJ.y}
-            stroke={Colors.primary}
-            strokeWidth={2.5}
-            strokeOpacity={0.7}
-          />
-        );
-      })}
-      {joints.map((joint, i) => (
-        <React.Fragment key={`joint-${i}`}>
-          {joint.detected && (
-            <>
-              <SvgCircle cx={joint.x} cy={joint.y} r={6} fill={Colors.primary} fillOpacity={0.3} />
-              <SvgCircle cx={joint.x} cy={joint.y} r={3.5} fill={Colors.primary} />
-            </>
-          )}
-        </React.Fragment>
-      ))}
-      <SvgText x={10} y={250} fill={Colors.primary} fontSize={11} fontWeight="600">
-        {`${detectedCount}/${totalCount} joints`}
+      <SvgText x={140} y={120} fill={Colors.formWarning} fontSize={13} fontWeight="600" textAnchor="middle">
+        포즈를 감지할 수 없습니다
+      </SvgText>
+      <SvgText x={140} y={140} fill={Colors.textTertiary} fontSize={11} textAnchor="middle">
+        전신이 카메라에 보이게 서주세요
       </SvgText>
     </Svg>
   );
 }
+
+// ─── MeasurementValue ─────────────────────────────────────────────────────────
 
 function MeasurementValue({ label, value, unit, delay }: { label: string; value: number; unit: string; delay: number }) {
   const [displayValue, setDisplayValue] = useState(0);
@@ -238,6 +228,8 @@ const measureStyles = StyleSheet.create({
   value: { fontSize: 16, fontWeight: '700' as const, color: Colors.primary },
 });
 
+// ─── CalibrationScreen ────────────────────────────────────────────────────────
+
 export default function CalibrationScreen() {
   const insets = useSafeAreaInsets();
   const { profile, setProfile } = useFitness();
@@ -248,11 +240,22 @@ export default function CalibrationScreen() {
   const [measureProgress, setMeasureProgress] = useState(0);
   const [stepMeasurements, setStepMeasurements] = useState<{ label: string; value: number; unit: string }[]>([]);
   const [poseDetected, setPoseDetected] = useState(false);
-  const [allMeasurements, setAllMeasurements] = useState<any>({});
+  const [allMeasurements, setAllMeasurements] = useState<CalibrationMeasurements>({});
+  const [liveKeypoints, setLiveKeypoints] = useState<DetectedKeypoint[] | null>(null);
+  const [stepFailed, setStepFailed] = useState(false);
+  const [bestKeypoints, setBestKeypoints] = useState<DetectedKeypoint[] | null>(null);
+  const [skippedSteps, setSkippedSteps] = useState<number[]>([]);
   const webTopInset = Platform.OS === 'web' ? 67 : 0;
   const topPad = Math.max(insets.top, webTopInset);
+
   const countdownRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const progressRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const cameraRef = useRef<CameraView>(null);
+  const frameIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const isMountedRef = useRef(true);
+
+  const [cameraPermission, requestCameraPermission] = useCameraPermissions();
+  const { isModelLoaded, modelError, detectFromBase64 } = usePoseDetection();
 
   const pulseAnim = useSharedValue(1);
   const scanLineY = useSharedValue(0);
@@ -261,18 +264,18 @@ export default function CalibrationScreen() {
     pulseAnim.value = withRepeat(
       withSequence(
         withTiming(1.15, { duration: 800, easing: Easing.inOut(Easing.ease) }),
-        withTiming(1, { duration: 800, easing: Easing.inOut(Easing.ease) })
+        withTiming(1, { duration: 800, easing: Easing.inOut(Easing.ease) }),
       ),
       -1,
-      true
+      true,
     );
     scanLineY.value = withRepeat(
       withSequence(
         withTiming(240, { duration: 2000, easing: Easing.linear }),
-        withTiming(0, { duration: 2000, easing: Easing.linear })
+        withTiming(0, { duration: 2000, easing: Easing.linear }),
       ),
       -1,
-      false
+      false,
     );
   }, []);
 
@@ -284,71 +287,132 @@ export default function CalibrationScreen() {
     top: scanLineY.value,
   }));
 
+  // Cleanup on unmount
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (countdownRef.current) clearInterval(countdownRef.current);
+      if (progressRef.current) clearInterval(progressRef.current);
+      if (frameIntervalRef.current) clearInterval(frameIntervalRef.current);
+    };
+  }, []);
+
   const overallProgress = ((currentStep + (measuring ? measureProgress : 0)) / STEPS.length) * 100;
 
-  const generateStepMeasurement = (stepIndex: number) => {
+  // ── Measurement generation ────────────────────────────────────────────────
+
+  const generateStepMeasurement = (stepIndex: number, kps: DetectedKeypoint[] | null): { label: string; value: number; unit: string }[] | null => {
+    const kp = (idx: number) => {
+      const k = kps?.[idx];
+      return k && k.score > 0.3 ? { x: k.x, y: k.y } : null;
+    };
+
     switch (stepIndex) {
       case 0: {
-        const h = 165 + Math.floor(Math.random() * 20);
-        const ratio = (0.95 + Math.random() * 0.1).toFixed(2);
-        setAllMeasurements((prev: any) => ({ ...prev, height: h }));
+        const nose = kp(0);
+        const lAnkle = kp(15);
+        const rAnkle = kp(16);
+        if (!nose || !lAnkle || !rAnkle) return null;
+        const ankleY = (lAnkle.y + rAnkle.y) / 2;
+        const spanRatio = ankleY - nose.y;
+        let h = Math.round(spanRatio * 200 * 1.08);
+        h = Math.max(150, Math.min(210, h));
+        const lSh = kp(5); const rSh = kp(6);
+        const lHp = kp(11); const rHp = kp(12);
+        let ratioVal = 97;
+        if (lSh && rSh && lHp && rHp) {
+          const torso = ((lSh.y + rSh.y) / 2 - nose.y);
+          const legs = (ankleY - (lHp.y + rHp.y) / 2);
+          ratioVal = torso > 0 && legs > 0 ? Math.round((legs / (torso + legs)) * 100) : 97;
+        }
+        setAllMeasurements((prev: CalibrationMeasurements) => ({ ...prev, height: h }));
         return [
           { label: '추정 키', value: h, unit: 'cm' },
-          { label: '상하체 비율', value: parseFloat(ratio) * 100, unit: '%' },
+          { label: '상하체 비율', value: ratioVal, unit: '%' },
         ];
       }
       case 1: {
-        const armSpan = 168 + Math.floor(Math.random() * 18);
-        setAllMeasurements((prev: any) => ({ ...prev, armSpan }));
+        const lWrist = kp(9); const rWrist = kp(10);
+        const lShoulder = kp(5); const rShoulder = kp(6);
+        if (!lWrist || !rWrist || !lShoulder || !rShoulder) return null;
+        const shoulderDist = dist(lShoulder, rShoulder);
+        const wristDist = dist(lWrist, rWrist);
+        let armSpan = Math.round((wristDist / shoulderDist) * 40);
+        armSpan = Math.max(140, Math.min(210, armSpan));
+        const shoulderW = Math.round(shoulderDist * 100);
+        setAllMeasurements((prev: CalibrationMeasurements) => ({ ...prev, armSpan }));
         return [
           { label: '팔 길이', value: armSpan, unit: 'cm' },
-          { label: '어깨 너비', value: 38 + Math.floor(Math.random() * 8), unit: 'cm' },
+          { label: '어깨 너비', value: Math.max(30, Math.min(55, shoulderW)), unit: 'cm' },
         ];
       }
       case 2: {
-        const sqAngle = 78 + Math.floor(Math.random() * 18);
-        setAllMeasurements((prev: any) => ({ ...prev, squat1: sqAngle }));
+        const lHip = kp(11); const lKnee = kp(13); const lAnkleS = kp(15);
+        const rHip = kp(12); const rKnee = kp(14); const rAnkleS = kp(16);
+        if (!lHip || !lKnee || !lAnkleS || !rHip || !rKnee || !rAnkleS) return null;
+        const lAngle = angleBetweenPoints(lHip, lKnee, lAnkleS);
+        const rAngle = angleBetweenPoints(rHip, rKnee, rAnkleS);
+        let sqAngle = Math.round((lAngle + rAngle) / 2);
+        sqAngle = Math.max(60, Math.min(170, sqAngle));
+        const kneeAngle = Math.round(Math.min(lAngle, rAngle));
+        setAllMeasurements((prev: CalibrationMeasurements) => ({ ...prev, squat1: sqAngle }));
         return [
           { label: '스쿼트 깊이', value: sqAngle, unit: '°' },
-          { label: '무릎 각도', value: 85 + Math.floor(Math.random() * 15), unit: '°' },
+          { label: '무릎 각도', value: kneeAngle, unit: '°' },
         ];
       }
       case 3: {
-        const sqAngle2 = allMeasurements.squat1 ? allMeasurements.squat1 + Math.floor(Math.random() * 6) - 3 : 82 + Math.floor(Math.random() * 12);
-        const consistency = 100 - Math.abs((allMeasurements.squat1 || 85) - sqAngle2) * 3;
-        setAllMeasurements((prev: any) => ({ ...prev, squat2: sqAngle2, squatConsistency: Math.max(85, consistency) }));
+        const lHip2 = kp(11); const lKnee2 = kp(13); const lAnkle2 = kp(15);
+        const rHip2 = kp(12); const rKnee2 = kp(14); const rAnkle2 = kp(16);
+        if (!lHip2 || !lKnee2 || !lAnkle2 || !rHip2 || !rKnee2 || !rAnkle2) return null;
+        const lAngle = angleBetweenPoints(lHip2, lKnee2, lAnkle2);
+        const rAngle = angleBetweenPoints(rHip2, rKnee2, rAnkle2);
+        let sqAngle2 = Math.round((lAngle + rAngle) / 2);
+        sqAngle2 = Math.max(60, Math.min(170, sqAngle2));
+        const consistency = allMeasurements.squat1
+          ? 100 - Math.abs(allMeasurements.squat1 - sqAngle2) * 3
+          : 90;
+        setAllMeasurements((prev: CalibrationMeasurements) => ({ ...prev, squat2: sqAngle2, squatConsistency: Math.max(50, consistency) }));
         return [
           { label: '스쿼트 깊이 (2회)', value: sqAngle2, unit: '°' },
-          { label: '일관성 점수', value: Math.max(85, Math.round(consistency)), unit: '%' },
+          { label: '일관성 점수', value: Math.max(50, Math.round(consistency)), unit: '%' },
         ];
       }
       case 4: {
-        const shoulderROM = 162 + Math.floor(Math.random() * 14);
-        const hipFlex = 112 + Math.floor(Math.random() * 18);
-        setAllMeasurements((prev: any) => ({ ...prev, shoulderFlexion: shoulderROM, hipFlexion: hipFlex }));
+        const lHipS = kp(11); const lShoulderS = kp(5); const lWristS = kp(9);
+        const rHipS = kp(12); const rShoulderS = kp(6); const rWristS = kp(10);
+        if (!lHipS || !lShoulderS || !lWristS || !rHipS || !rShoulderS || !rWristS) return null;
+        const lAngle = angleBetweenPoints(lHipS, lShoulderS, lWristS);
+        const rAngle = angleBetweenPoints(rHipS, rShoulderS, rWristS);
+        let shoulderROM = Math.round((lAngle + rAngle) / 2);
+        shoulderROM = Math.max(90, Math.min(180, shoulderROM));
+        const hipAngle = angleBetweenPoints(lShoulderS, lHipS, { x: lHipS.x, y: lHipS.y + 0.2 });
+        const hipFlex = Math.round(Math.max(80, Math.min(170, hipAngle)));
+        setAllMeasurements((prev: CalibrationMeasurements) => ({ ...prev, shoulderFlexion: shoulderROM, hipFlexion: hipFlex }));
         return [
           { label: '어깨 ROM', value: shoulderROM, unit: '°' },
-          { label: '골반 안정성', value: 88 + Math.floor(Math.random() * 10), unit: '%' },
+          { label: '골반 가동범위', value: hipFlex, unit: '°' },
         ];
       }
       default:
-        return [];
+        return null;
     }
   };
+
+  // ── startMeasurement ──────────────────────────────────────────────────────
 
   const startMeasurement = () => {
     const step = STEPS[currentStep];
     setMeasuring(true);
     setPoseDetected(false);
+    setStepFailed(false);
     setMeasureProgress(0);
     setStepMeasurements([]);
+    setLiveKeypoints(null);
+    setBestKeypoints(null);
     setCountdown(step.duration);
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-
-    setTimeout(() => {
-      setPoseDetected(true);
-      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    }, 800);
 
     let elapsed = 0;
     const totalDuration = step.duration;
@@ -373,59 +437,151 @@ export default function CalibrationScreen() {
         return prev - 1;
       });
     }, 1000);
+
+    // Frame capture loop — only when model is loaded and camera is ready
+    if (isModelLoaded && cameraRef.current) {
+      frameIntervalRef.current = setInterval(() => {
+        void (async () => {
+          if (!cameraRef.current || !isMountedRef.current) return;
+          try {
+            const photo = await cameraRef.current.takePictureAsync({
+              base64: true,
+              quality: 0.2,
+              skipProcessing: true,
+            });
+            if (!photo?.base64) return;
+            const kps = await detectFromBase64(photo.base64, photo.width, photo.height);
+            if (kps && isMountedRef.current) {
+              setLiveKeypoints(kps);
+              const visibleCount = kps.filter(kp => kp.score > 0.3).length;
+              if (visibleCount >= 5) {
+                setPoseDetected(true);
+                setBestKeypoints(prev => {
+                  const prevCount = prev?.filter(kp => kp.score > 0.3).length ?? 0;
+                  return visibleCount > prevCount ? kps : prev;
+                });
+              }
+            }
+          } catch { /* ignore per-frame errors */ }
+        })();
+      }, 150);
+    }
+  };
+
+  // ── finishMeasurement ─────────────────────────────────────────────────────
+
+  const advanceToNextStep = () => {
+    if (currentStep < STEPS.length - 1) {
+      setCurrentStep(prev => prev + 1);
+      setMeasuring(false);
+      setPoseDetected(false);
+      setStepFailed(false);
+      setMeasureProgress(0);
+      setStepMeasurements([]);
+      setLiveKeypoints(null);
+      setBestKeypoints(null);
+    } else {
+      completeCalibration();
+    }
+  };
+
+  const completeCalibration = () => {
+    const avgSquat = allMeasurements.squat1
+      ? Math.round((allMeasurements.squat1 + (allMeasurements.squat2 || allMeasurements.squat1)) / 2)
+      : 0;
+    const targetSquatROM = avgSquat > 0 ? Math.min(avgSquat + 5, 95) : 0;
+    const hasAllData = allMeasurements.height && allMeasurements.armSpan && allMeasurements.squat1 && allMeasurements.shoulderFlexion;
+
+    const calibration: CalibrationData = {
+      height: allMeasurements.height || 0,
+      armSpan: allMeasurements.armSpan || 0,
+      squatDepthAngle: avgSquat,
+      shoulderFlexion: allMeasurements.shoulderFlexion || 0,
+      hipFlexion: allMeasurements.hipFlexion || 0,
+      targetSquatROM,
+      cameraDistance: 2.5,
+      calibratedAt: new Date().toISOString(),
+      skippedSteps: skippedSteps.length > 0 ? skippedSteps : undefined,
+      detectionQuality: hasAllData && skippedSteps.length === 0 ? 'full' : 'partial',
+    };
+
+    setProfile({
+      name: profile?.name || '사용자',
+      fitnessLevel: profile?.fitnessLevel || 'beginner',
+      goals: profile?.goals || [],
+      concerns: profile?.concerns || [],
+      calibration,
+      feedbackPreferences: profile?.feedbackPreferences || {},
+      onboardingComplete: true,
+    });
+
+    setMeasuring(false);
+    setCompleted(true);
+  };
+
+  const skipCurrentStep = () => {
+    setSkippedSteps(prev => [...prev, currentStep]);
+    setStepFailed(false);
+    setMeasuring(false);
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    setTimeout(() => advanceToNextStep(), 300);
   };
 
   const finishMeasurement = () => {
+    if (frameIntervalRef.current) {
+      clearInterval(frameIntervalRef.current);
+      frameIntervalRef.current = null;
+    }
     if (progressRef.current) clearInterval(progressRef.current);
     setMeasureProgress(1);
-    const results = generateStepMeasurement(currentStep);
+
+    // Use bestKeypoints (highest quality frame) or fall back to liveKeypoints
+    const kpsToUse = bestKeypoints || liveKeypoints;
+    const results = generateStepMeasurement(currentStep, kpsToUse);
+
+    if (results === null) {
+      // Step FAILED — show failure UI
+      setStepFailed(true);
+      setMeasuring(false);
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+      return;
+    }
+
     setStepMeasurements(results);
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-
-    setTimeout(() => {
-      if (currentStep < STEPS.length - 1) {
-        setCurrentStep(prev => prev + 1);
-        setMeasuring(false);
-        setPoseDetected(false);
-        setMeasureProgress(0);
-        setStepMeasurements([]);
-      } else {
-        const avgSquat = allMeasurements.squat1 ? Math.round((allMeasurements.squat1 + (allMeasurements.squat2 || allMeasurements.squat1)) / 2) : 88;
-        const targetSquatROM = Math.min(avgSquat + 5, 95);
-
-        const calibration: CalibrationData = {
-          height: allMeasurements.height || 173,
-          armSpan: allMeasurements.armSpan || 175,
-          squatDepthAngle: avgSquat,
-          shoulderFlexion: allMeasurements.shoulderFlexion || 170,
-          hipFlexion: allMeasurements.hipFlexion || 120,
-          targetSquatROM,
-          cameraDistance: 2.5,
-          calibratedAt: new Date().toISOString(),
-        };
-
-        setProfile({
-          name: profile?.name || '사용자',
-          fitnessLevel: profile?.fitnessLevel || 'beginner',
-          goals: profile?.goals || [],
-          concerns: profile?.concerns || [],
-          calibration,
-          feedbackPreferences: profile?.feedbackPreferences || {},
-          onboardingComplete: true,
-        });
-
-        setMeasuring(false);
-        setCompleted(true);
-      }
-    }, 1800);
+    setTimeout(() => advanceToNextStep(), 1800);
   };
 
-  useEffect(() => {
-    return () => {
-      if (countdownRef.current) clearInterval(countdownRef.current);
-      if (progressRef.current) clearInterval(progressRef.current);
-    };
-  }, []);
+  // ── Camera permission gates ───────────────────────────────────────────────
+
+  if (!cameraPermission) {
+    return (
+      <View style={[styles.container, { paddingTop: topPad, alignItems: 'center', justifyContent: 'center' }]}>
+        <Text style={{ color: Colors.textSecondary, fontSize: 14 }}>카메라 권한 확인 중...</Text>
+      </View>
+    );
+  }
+
+  if (!cameraPermission.granted) {
+    return (
+      <View style={[styles.container, { paddingTop: topPad, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 32 }]}>
+        <MaterialIcons name="camera-alt" size={48} color={Colors.primary} />
+        <Text style={{ color: Colors.textPrimary, fontSize: 18, fontWeight: '700', marginTop: 16, marginBottom: 8, textAlign: 'center' }}>
+          카메라 권한 필요
+        </Text>
+        <Text style={{ color: Colors.textSecondary, fontSize: 14, textAlign: 'center', marginBottom: 24 }}>
+          캘리브레이션을 위해 카메라 접근이 필요합니다.
+        </Text>
+        <Pressable onPress={requestCameraPermission} style={({ pressed }) => [pressed && { opacity: 0.9 }]}>
+          <LinearGradient colors={[Colors.primary, Colors.primaryDim]} style={styles.doneBtn}>
+            <Text style={styles.doneBtnText}>권한 허용</Text>
+          </LinearGradient>
+        </Pressable>
+      </View>
+    );
+  }
+
+  // ── Completed screen ──────────────────────────────────────────────────────
 
   if (completed) {
     const cal = profile?.calibration;
@@ -433,11 +589,19 @@ export default function CalibrationScreen() {
       <View style={[styles.container, { paddingTop: topPad }]}>
         <Animated.View entering={FadeIn.duration(500)} style={styles.completeContainer}>
           <View style={styles.completeIcon}>
-            <MaterialIcons name="check-circle" size={64} color={Colors.formGood} />
+            <MaterialIcons
+              name={cal?.detectionQuality === 'partial' ? 'warning' : 'check-circle'}
+              size={64}
+              color={cal?.detectionQuality === 'partial' ? Colors.formWarning : Colors.formGood}
+            />
           </View>
-          <Text style={styles.completeTitle}>캘리브레이션 완료</Text>
+          <Text style={styles.completeTitle}>
+            {cal?.detectionQuality === 'partial' ? '캘리브레이션 부분 완료' : '캘리브레이션 완료'}
+          </Text>
           <Text style={styles.completeDesc}>
-            체형과 가동범위를 분석했어요.{'\n'}맞춤 폼 기준이 자동 설정되었습니다.
+            {cal?.detectionQuality === 'partial'
+              ? `일부 단계를 건너뛰었습니다.\n나중에 다시 캘리브레이션을 진행할 수 있어요.`
+              : `체형과 가동범위를 분석했어요.\n맞춤 폼 기준이 자동 설정되었습니다.`}
           </Text>
 
           <View style={styles.resultCard}>
@@ -472,6 +636,8 @@ export default function CalibrationScreen() {
                 router.replace('/(tabs)');
               }
             }}
+            accessibilityLabel="메인으로 이동"
+            accessibilityRole="button"
             style={({ pressed }) => [pressed && { opacity: 0.9 }]}
           >
             <LinearGradient colors={[Colors.primary, Colors.primaryDim]} style={styles.doneBtn}>
@@ -483,13 +649,15 @@ export default function CalibrationScreen() {
     );
   }
 
+  // ── Main calibration UI ───────────────────────────────────────────────────
+
   const step = STEPS[currentStep];
   const showResults = stepMeasurements.length > 0;
 
   return (
     <View style={[styles.container, { paddingTop: topPad }]}>
       <View style={styles.topBar}>
-        <Pressable onPress={() => router.back()} style={styles.closeBtn}>
+        <Pressable onPress={() => router.back()} accessibilityLabel="캘리브레이션 닫기" accessibilityRole="button" style={styles.closeBtn}>
           <Ionicons name="close" size={24} color={Colors.textPrimary} />
         </Pressable>
         <Text style={styles.topTitle}>1분 캘리브레이션</Text>
@@ -506,6 +674,10 @@ export default function CalibrationScreen() {
 
           <View style={styles.cameraViewport}>
             <View style={styles.cameraInner}>
+              {/* Real camera feed */}
+              <CameraView ref={cameraRef} style={StyleSheet.absoluteFill} facing="front" />
+
+              {/* Pre-measurement guide */}
               {!measuring && !showResults && (
                 <View style={styles.poseGuide}>
                   <Animated.View style={pulseStyle}>
@@ -515,9 +687,10 @@ export default function CalibrationScreen() {
                 </View>
               )}
 
+              {/* Measuring — real skeleton overlay */}
               {measuring && (
                 <>
-                  <SkeletonOverlay step={currentStep} progress={measureProgress} />
+                  <SkeletonOverlay step={currentStep} progress={measureProgress} realKeypoints={liveKeypoints} />
                   <Animated.View style={[styles.scanLine, scanStyle]} />
                   <View style={styles.countdownBadge}>
                     <Text style={styles.countdownText}>{countdown}</Text>
@@ -533,6 +706,18 @@ export default function CalibrationScreen() {
                 <View style={styles.resultsOverlay}>
                   <MaterialIcons name="check-circle" size={36} color={Colors.formGood} />
                   <Text style={styles.resultsTitle}>측정 완료</Text>
+                </View>
+              )}
+
+              {/* AI model status badge */}
+              {!isModelLoaded && !modelError && (
+                <View style={styles.modelLoadBadge}>
+                  <Text style={styles.modelLoadText}>AI 모델 로딩 중...</Text>
+                </View>
+              )}
+              {modelError !== null && (
+                <View style={styles.modelLoadBadge}>
+                  <Text style={styles.modelLoadText}>시뮬레이션 모드</Text>
                 </View>
               )}
 
@@ -552,7 +737,33 @@ export default function CalibrationScreen() {
           <Text style={styles.stepTitle}>{step.title}</Text>
           <Text style={styles.stepDesc}>{measuring ? step.measuringLabel : step.desc}</Text>
 
-          {showResults && (
+          {stepFailed && (
+            <Animated.View entering={FadeInUp.duration(400)} style={styles.failCard}>
+              <MaterialIcons name="error-outline" size={36} color={Colors.formDanger} />
+              <Text style={styles.failTitle}>포즈 감지 실패</Text>
+              <Text style={styles.failDesc}>
+                카메라에 전신이 보이는지 확인하고 다시 시도하세요.{'\n'}
+                조명이 충분한지 확인해주세요.
+              </Text>
+              <View style={styles.failActions}>
+                <Pressable
+                  onPress={() => { setStepFailed(false); startMeasurement(); }}
+                  style={({ pressed }) => [styles.retryBtn, pressed && { opacity: 0.8 }]}
+                >
+                  <MaterialIcons name="refresh" size={18} color={Colors.textInverse} />
+                  <Text style={styles.retryBtnText}>다시 측정하기</Text>
+                </Pressable>
+                <Pressable
+                  onPress={skipCurrentStep}
+                  style={({ pressed }) => [styles.skipBtn, pressed && { opacity: 0.8 }]}
+                >
+                  <Text style={styles.skipBtnText}>이 단계 건너뛰기</Text>
+                </Pressable>
+              </View>
+            </Animated.View>
+          )}
+
+          {showResults && !stepFailed && (
             <Animated.View entering={FadeInUp.duration(400)} style={styles.liveMeasureCard}>
               {stepMeasurements.map((m, i) => (
                 <MeasurementValue key={i} label={m.label} value={m.value} unit={m.unit} delay={i * 400} />
@@ -560,7 +771,7 @@ export default function CalibrationScreen() {
             </Animated.View>
           )}
 
-          {!showResults && (
+          {!showResults && !stepFailed && (
             <View style={styles.tipRow}>
               <MaterialIcons name="lightbulb" size={16} color={Colors.accent} />
               <Text style={styles.tipText}>{step.guideTip}</Text>
@@ -574,9 +785,11 @@ export default function CalibrationScreen() {
         </Animated.View>
 
         <View style={[styles.bottomActions, { paddingBottom: Math.max(insets.bottom, Platform.OS === 'web' ? 34 : 16) }]}>
-          {!measuring && !showResults && (
+          {!measuring && !showResults && !stepFailed && (
             <Pressable
               onPress={startMeasurement}
+              accessibilityLabel="측정 시작"
+              accessibilityRole="button"
               style={({ pressed }) => [pressed && { opacity: 0.9, transform: [{ scale: 0.98 }] }]}
             >
               <LinearGradient
@@ -594,7 +807,7 @@ export default function CalibrationScreen() {
               <Text style={styles.measuringText}>{step.measuringLabel}</Text>
             </View>
           )}
-          {showResults && !measuring && (
+          {showResults && !measuring && !stepFailed && (
             <View style={styles.measuringBar}>
               <MaterialIcons name="hourglass-top" size={18} color={Colors.primary} />
               <Text style={styles.measuringText}>다음 단계로 이동 중...</Text>
@@ -605,6 +818,8 @@ export default function CalibrationScreen() {
     </View>
   );
 }
+
+// ─── Styles ───────────────────────────────────────────────────────────────────
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: Colors.bg },
@@ -714,4 +929,31 @@ const styles = StyleSheet.create({
   resultValue: { fontSize: 18, fontWeight: '700' as const, color: Colors.primary },
   doneBtn: { paddingVertical: 16, paddingHorizontal: 48, borderRadius: 14 },
   doneBtnText: { fontSize: 17, fontWeight: '700' as const, color: Colors.textInverse, textAlign: 'center' },
+
+  modelLoadBadge: {
+    position: 'absolute', top: 12, left: 12,
+    backgroundColor: 'rgba(0,0,0,0.6)',
+    paddingHorizontal: 10, paddingVertical: 5, borderRadius: 12,
+  },
+  modelLoadText: { fontSize: 10, color: Colors.textSecondary, fontWeight: '500' as const },
+
+  failCard: {
+    backgroundColor: Colors.bgCard, borderRadius: 14, padding: 20, width: '100%',
+    borderWidth: 1, borderColor: Colors.formDanger + '40', marginTop: 12,
+    alignItems: 'center', gap: 8,
+  },
+  failTitle: { fontSize: 17, fontWeight: '700' as const, color: Colors.formDanger },
+  failDesc: { fontSize: 13, color: Colors.textSecondary, textAlign: 'center', lineHeight: 20 },
+  failActions: { flexDirection: 'row', gap: 10, marginTop: 8, width: '100%' },
+  retryBtn: {
+    flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center',
+    backgroundColor: Colors.primary, paddingVertical: 12, borderRadius: 10, gap: 6,
+  },
+  retryBtnText: { fontSize: 14, fontWeight: '600' as const, color: Colors.textInverse },
+  skipBtn: {
+    flex: 1, alignItems: 'center', justifyContent: 'center',
+    backgroundColor: Colors.bgCard, paddingVertical: 12, borderRadius: 10,
+    borderWidth: 1, borderColor: Colors.border,
+  },
+  skipBtnText: { fontSize: 14, fontWeight: '600' as const, color: Colors.textSecondary },
 });

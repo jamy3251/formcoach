@@ -29,7 +29,7 @@ export default function ReportScreen() {
     return (
       <View style={[styles.container, { paddingTop: topPad }]}>
         <View style={styles.headerBar}>
-          <Pressable onPress={() => router.back()} style={styles.backBtn}>
+          <Pressable onPress={() => router.back()} accessibilityLabel="뒤로가기" accessibilityRole="button" style={styles.backBtn}>
             <Ionicons name="chevron-back" size={24} color={Colors.textPrimary} />
           </Pressable>
         </View>
@@ -59,7 +59,7 @@ export default function ReportScreen() {
         <Pressable onPress={() => {
           if (router.canGoBack()) router.back();
           else router.replace('/(tabs)');
-        }} style={styles.backBtn}>
+        }} accessibilityLabel="뒤로가기" accessibilityRole="button" style={styles.backBtn}>
           <Ionicons name="chevron-back" size={24} color={Colors.textPrimary} />
         </Pressable>
         <Text style={styles.headerTitle}>운동 리포트</Text>
@@ -131,6 +131,8 @@ export default function ReportScreen() {
               Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
               setShowDeepDive(!showDeepDive);
             }}
+            accessibilityLabel="상세 분석 토글"
+            accessibilityRole="button"
             style={styles.deepDiveToggle}
           >
             <Text style={styles.deepDiveToggleText}>
@@ -271,6 +273,8 @@ export default function ReportScreen() {
               if (router.canGoBack()) router.back();
               else router.replace('/(tabs)');
             }}
+            accessibilityLabel="완료"
+            accessibilityRole="button"
             style={styles.doneBtn}
           >
             <Text style={styles.doneBtnText}>완료</Text>

@@ -27,13 +27,14 @@ import { Colors } from '@/constants/colors';
 import { useFitness, RepData, WorkoutSession, MuscleActivation } from '@/context/FitnessContext';
 import { FormFeedbackBanner } from '@/components/FormFeedbackBanner';
 import { ProgressRing } from '@/components/ProgressRing';
+import { compareToReference, generateComparisonFeedback } from '@/utils/poseComparison';
 
 type Phase = 'ready' | 'active' | 'paused' | 'rest' | 'complete';
 
 export default function SessionScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const insets = useSafeAreaInsets();
-  const { exercises, addSession, profile } = useFitness();
+  const { exercises, addSession, profile, getDefaultReferenceForExercise } = useFitness();
   const exercise = exercises.find(e => e.id === id);
   const webTopInset = Platform.OS === 'web' ? 67 : 0;
   const topPad = Math.max(insets.top, webTopInset);
@@ -56,7 +57,6 @@ export default function SessionScreen() {
 
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const cueRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const repRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const startTimeRef = useRef<string>(new Date().toISOString());
   const prevErrorRef = useRef<string>('');
 
@@ -83,56 +83,34 @@ export default function SessionScreen() {
         setElapsedSeconds(prev => prev + 1);
       }, 1000);
 
-      let repCounter = currentRep;
-      repRef.current = setInterval(() => {
-        repCounter += 1;
-        if (repCounter > targetReps) {
-          handleSetComplete();
-          return;
-        }
-        setCurrentRep(repCounter);
-        generateRepFeedback(repCounter);
-      }, (exercise?.repDuration || 3) * 1000);
+      // No auto rep counting — user must manually count reps or use pose detection
 
       let cueIndex = 0;
       cueRef.current = setInterval(() => {
         if (!exercise) return;
-        const errorPool = exercise.commonErrors;
-        const rand = Math.random();
 
-        if (rand < 0.45) {
-          const goodMessages = [
-            '좋아요, 지금 폼 유지!',
-            '훌륭한 깊이예요!',
-            '템포가 안정적이에요.',
-            '좋은 리듬이에요, 계속!',
-            'ROM이 좋아요!',
+        // Check if reference video exists for this exercise
+        const refVideo = getDefaultReferenceForExercise(exercise.id);
+        if (refVideo && refVideo.keypointFrames.length > 0) {
+          // When reference exists, show reference-based guidance
+          const cueMessages = [
+            '레퍼런스 폼을 참고하여 자세를 유지하세요.',
+            '레퍼런스 영상의 동작을 따라해보세요.',
+            '모범 자세와 비교하며 운동하세요.',
           ];
-          const msg = goodMessages[cueIndex % goodMessages.length];
-          setCurrentCue({ message: msg, severity: 'good' });
-          setLastPraise(msg);
+          setCurrentCue({ message: cueMessages[cueIndex % cueMessages.length], severity: 'good' });
           Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-        } else if (rand < 0.8) {
-          const warnings = errorPool.filter(e => e.severity === 'warning');
-          if (warnings.length > 0) {
-            const warn = warnings[cueIndex % warnings.length];
-            if (warn.id !== prevErrorRef.current) {
-              setCurrentCue({ message: warn.cueKo, severity: 'warning' });
-              prevErrorRef.current = warn.id;
-              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-            }
-          }
         } else {
-          const dangers = errorPool.filter(e => e.severity === 'danger');
-          if (dangers.length > 0) {
-            const danger = dangers[cueIndex % dangers.length];
-            setCurrentCue({ message: danger.cueKo, severity: 'danger' });
-            prevErrorRef.current = danger.id;
-            Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
-            Vibration.vibrate([0, 200, 100, 200]);
-            setDangerPaused(true);
-            setTimeout(() => setDangerPaused(false), 3000);
-          }
+          // No reference: show exercise-specific tips from commonErrors
+          const errorPool = exercise.commonErrors;
+          const tipMessages = [
+            '카메라로 자세를 확인하세요.',
+            '기록실에서 모범 영상을 등록하면 더 정확한 코칭을 받을 수 있어요.',
+            ...errorPool.filter(e => e.severity === 'warning').map(e => e.cueKo),
+          ];
+          const msg = tipMessages[cueIndex % tipMessages.length];
+          setCurrentCue({ message: msg, severity: 'warning' });
+          Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
         }
 
         setShowCue(true);
@@ -146,7 +124,6 @@ export default function SessionScreen() {
 
       return () => {
         if (timerRef.current) clearInterval(timerRef.current);
-        if (repRef.current) clearInterval(repRef.current);
         if (cueRef.current) clearInterval(cueRef.current);
         clearInterval(breatheInterval);
       };
@@ -168,30 +145,31 @@ export default function SessionScreen() {
   }, [phase]);
 
   const generateRepFeedback = (repNum: number) => {
-    const score = 70 + Math.floor(Math.random() * 30);
     const phases = exercise?.phases || ['준비'];
     const phaseIdx = repNum % phases.length;
     setMovementPhase(phases[phaseIdx]);
+
+    // Use current form score as baseline (no random generation)
+    const score = formScore;
     setFormScore(prev => Math.round((prev * 0.8) + (score * 0.2)));
 
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
 
     const errors: string[] = [];
-    if (score < 80 && exercise) {
-      const randomError = exercise.commonErrors[Math.floor(Math.random() * exercise.commonErrors.length)];
-      errors.push(randomError.label);
+    if (score < 65 && exercise) {
+      errors.push('폼 보정 필요');
     }
 
     const muscleLoad: MuscleActivation[] = exercise?.muscleActivationMap.map(m => ({
       muscle: m.muscle,
-      estimatedLoad: Math.max(20, m.estimatedLoad + Math.floor(Math.random() * 20 - 10)),
+      estimatedLoad: m.estimatedLoad,
     })) || [];
 
     const repData: RepData = {
       repNumber: repNum,
       formScore: score,
-      romPercent: 75 + Math.floor(Math.random() * 25),
-      tempoSeconds: (exercise?.repDuration || 3) + (Math.random() * 1.5 - 0.75),
+      romPercent: 80,
+      tempoSeconds: exercise?.repDuration || 3,
       phase: phases[phaseIdx],
       errors,
       timestamp: Date.now(),
@@ -208,7 +186,6 @@ export default function SessionScreen() {
 
   const handleSetComplete = useCallback(() => {
     if (timerRef.current) clearInterval(timerRef.current);
-    if (repRef.current) clearInterval(repRef.current);
     if (cueRef.current) clearInterval(cueRef.current);
 
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
@@ -310,7 +287,7 @@ export default function SessionScreen() {
     return (
       <View style={[styles.container, { paddingTop: topPad }]}>
         <View style={styles.topBar}>
-          <Pressable onPress={() => router.back()} style={styles.closeBtn}>
+          <Pressable onPress={() => router.back()} accessibilityLabel="세션 종료" accessibilityRole="button" style={styles.closeBtn}>
             <Ionicons name="close" size={24} color={Colors.textPrimary} />
           </Pressable>
         </View>
@@ -356,6 +333,8 @@ export default function SessionScreen() {
                 setPhase('active');
                 setCurrentRep(0);
               }}
+              accessibilityLabel="운동 시작"
+              accessibilityRole="button"
               style={({ pressed }) => [styles.goBtn, pressed && { opacity: 0.9, transform: [{ scale: 0.97 }] }]}
             >
               <MaterialIcons name="play-arrow" size={36} color={Colors.textInverse} />
@@ -390,6 +369,8 @@ export default function SessionScreen() {
                 Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
                 startNextSet();
               }}
+              accessibilityLabel="휴식 건너뛰기"
+              accessibilityRole="button"
               style={styles.skipBtn}
             >
               <Text style={styles.skipBtnText}>휴식 건너뛰기</Text>
@@ -432,6 +413,8 @@ export default function SessionScreen() {
               ]
             );
           }}
+          accessibilityLabel="세션 종료"
+          accessibilityRole="button"
           style={styles.closeBtn}
         >
           <Ionicons name="close" size={24} color={Colors.textPrimary} />
@@ -523,6 +506,47 @@ export default function SessionScreen() {
           severity={currentCue.severity}
           visible={showCue}
         />
+
+        {/* Manual rep count + set control buttons */}
+        <View style={styles.manualRepRow}>
+          <Pressable
+            onPress={() => {
+              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+              const newRep = currentRep + 1;
+              if (newRep <= targetReps) {
+                setCurrentRep(newRep);
+                generateRepFeedback(newRep);
+              }
+            }}
+            style={({ pressed }) => [styles.addRepBtn, pressed && { opacity: 0.85 }]}
+          >
+            <MaterialIcons name="add" size={24} color={Colors.textInverse} />
+            <Text style={styles.addRepBtnText}>횟수 +1</Text>
+          </Pressable>
+        </View>
+
+        <View style={styles.setControlRow}>
+          <Pressable
+            onPress={() => {
+              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Heavy);
+              handleSetComplete();
+            }}
+            style={({ pressed }) => [styles.completeSetBtn, pressed && { opacity: 0.85 }]}
+          >
+            <MaterialIcons name="check" size={20} color={Colors.textInverse} />
+            <Text style={styles.completeSetBtnText}>세트 완료</Text>
+          </Pressable>
+          <Pressable
+            onPress={() => {
+              Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+              handleSetComplete();
+            }}
+            style={({ pressed }) => [styles.skipSetBtn, pressed && { opacity: 0.85 }]}
+          >
+            <MaterialIcons name="skip-next" size={20} color={Colors.secondary} />
+            <Text style={styles.skipSetBtnText}>건너뛰기</Text>
+          </Pressable>
+        </View>
       </View>
     </View>
   );
@@ -636,4 +660,22 @@ const styles = StyleSheet.create({
   completeScore: { fontSize: 56, fontWeight: '700' as const, color: Colors.formGood },
   completeScoreLabel: { fontSize: 16, color: Colors.textSecondary },
   completeSummary: { fontSize: 14, color: Colors.textTertiary },
+  manualRepRow: { flexDirection: 'row', justifyContent: 'center', marginTop: 4 },
+  addRepBtn: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6,
+    backgroundColor: Colors.accent, paddingVertical: 12, paddingHorizontal: 32, borderRadius: 12,
+  },
+  addRepBtnText: { fontSize: 16, fontWeight: '700' as const, color: Colors.textInverse },
+  setControlRow: { flexDirection: 'row', gap: 10, marginTop: 4 },
+  completeSetBtn: {
+    flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6,
+    backgroundColor: Colors.primary, paddingVertical: 14, borderRadius: 12,
+  },
+  completeSetBtnText: { fontSize: 15, fontWeight: '700' as const, color: Colors.textInverse },
+  skipSetBtn: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 4,
+    paddingHorizontal: 18, paddingVertical: 14, borderRadius: 12,
+    backgroundColor: `${Colors.secondary}12`, borderWidth: 1, borderColor: `${Colors.secondary}30`,
+  },
+  skipSetBtnText: { fontSize: 14, fontWeight: '600' as const, color: Colors.secondary },
 });
