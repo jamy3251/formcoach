@@ -1,0 +1,27 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(head:*)",
+      "Bash(tail:*)",
+      "Bash(grep:*)",
+      "Bash(wc:*)",
+      "Bash(cd /c/Users/User/Desktop/AI-Fitness-Coach/AI-Fitness-Coach && npm install @tensorflow/tfjs@4.22.0 @tensorflow/tfjs-react-native@0.8.0 @tensorflow-models/pose-detection@2.1.3 --legacy-peer-deps 2>&1)",
+      "Bash(cd /c/Users/User/Desktop/AI-Fitness-Coach/AI-Fitness-Coach && npx tsc --noEmit 2>&1)",
+      "WebFetch(domain:localhost)",
+      "Bash(curl:*)",
+      "Bash(eas:*)",
+      "WebFetch(domain:job-logs.eascdn.net)",
+      "WebSearch",
+      "WebFetch(domain:github.com)",
+      "WebFetch(domain:developers.google.com)",
+      "WebFetch(domain:medium.com)",
+      "WebFetch(domain:www.npmjs.com)",
+      "Bash(cd:*)",
+      "Bash(cd \"/c/Users/User/Desktop/AI-Fitness-Coach/AI-Fitness-Coach\" && npx eas-cli build --platform android --profile preview --non-interactive 2>&1)",
+      "Bash(cd /c/Users/User/Desktop/AI-Fitness-Coach/AI-Fitness-Coach && npx expo export --platform web 2>&1)",
+      "Bash(cd /c/Users/User/Desktop/AI-Fitness-Coach/AI-Fitness-Coach && npx tsc --noEmit --pretty 2>&1)",
+      "Bash(cd /c/Users/User/Desktop/AI-Fitness-Coach/AI-Fitness-Coach && npm install @tensorflow/tfjs-backend-webgpu 2>&1)",
+      "Bash(cd C:\\\\Users\\\\User\\\\Desktop\\\\AI-Fitness-Coach\\\\AI-Fitness-Coach:*)"
+    ]
+  }
+}
