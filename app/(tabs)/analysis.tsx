@@ -18,10 +18,19 @@ import Animated, { FadeInDown, FadeInUp } from 'react-native-reanimated';
 import * as ImagePicker from 'expo-image-picker';
 import * as Haptics from 'expo-haptics';
 import { Colors } from '@/constants/colors';
-import { useFitness, VideoAnalysis, MuscleActivation, ReferenceVideo } from '@/context/FitnessContext';
+import { useFitness, VideoAnalysis, ReferenceVideo } from '@/context/FitnessContext';
 import { ProgressRing } from '@/components/ProgressRing';
 import { usePoseDetection } from '@/hooks/usePoseDetection';
 import { extractKeypointsFromVideo } from '@/utils/extractVideoKeypoints';
+import { compareSequences } from '@/utils/poseComparison';
+import {
+  computeROMPercent,
+  computeSymmetryScore,
+  detectFormErrors,
+  getMuscleActivation,
+  computeTempo,
+  estimateRepsFromFrames,
+} from '@/utils/realTimeAnalysis';
 
 const EXERCISE_OPTIONS = [
   { id: 'squat', nameKo: '바벨 스쿼트' },
@@ -32,89 +41,6 @@ const EXERCISE_OPTIONS = [
   { id: 'pullup', nameKo: '풀업' },
   { id: 'other', nameKo: '기타 운동' },
 ];
-
-function generateSimulatedAnalysis(exerciseId: string, exerciseName: string, videoUri: string, duration: number): Omit<VideoAnalysis, 'id' | 'analyzedAt' | 'status' | 'analysisProgress'> {
-  const reps = Math.max(3, Math.floor(duration / 3.5));
-  const formScore = 60 + Math.floor(Math.random() * 35);
-  const romEstimate = 65 + Math.floor(Math.random() * 30);
-  const symmetryScore = 75 + Math.floor(Math.random() * 20);
-
-  const errorPool: { label: string; severity: 'warning' | 'danger'; description: string }[] = exerciseId === 'squat' ? [
-    { label: '무릎 내측 붕괴', severity: 'danger', description: '하강 시 무릎이 안쪽으로 모이는 패턴이 감지되었습니다. 발바닥 3점 지지를 의식하세요.' },
-    { label: '과도한 전방 기울기', severity: 'warning', description: '상체가 앞으로 치우쳐 있습니다. 가슴을 더 펴보세요.' },
-    { label: '깊이 부족', severity: 'warning', description: '대퇴가 수평 이하로 내려가지 않았습니다. ROM을 늘려보세요.' },
-    { label: '발뒤꿈치 들림', severity: 'danger', description: '최저점에서 발뒤꿈치가 뜨고 있습니다. 발목 가동성 훈련이 필요합니다.' },
-  ] : exerciseId === 'deadlift' ? [
-    { label: '허리 굽힘', severity: 'danger', description: '리프트 중 요추가 둥글게 말리고 있습니다. 중립 척추를 유지하세요.' },
-    { label: '바벨 전방 이탈', severity: 'warning', description: '바가 몸에서 멀어지고 있습니다. 정강이에 붙여서 올리세요.' },
-    { label: '엉덩이 빠른 상승', severity: 'warning', description: '하체보다 엉덩이가 먼저 올라갑니다. 동시에 올리세요.' },
-  ] : exerciseId === 'bench_press' ? [
-    { label: '팔꿈치 벌어짐', severity: 'warning', description: '팔꿈치가 90도 이상 벌어져 있습니다. 45도 각도를 유지하세요.' },
-    { label: '비대칭 프레스', severity: 'danger', description: '한쪽이 먼저 올라가고 있습니다. 균등하게 밀어주세요.' },
-    { label: '엉덩이 벤치 이탈', severity: 'warning', description: '무거운 무게에서 엉덩이가 벤치에서 떨어지고 있습니다.' },
-  ] : [
-    { label: '자세 불안정', severity: 'warning', description: '전반적인 자세 안정성을 높일 필요가 있습니다.' },
-    { label: '가동범위 부족', severity: 'warning', description: '움직임의 전체 범위를 활용하지 않고 있습니다.' },
-    { label: '템포 불균일', severity: 'warning', description: '반복 간 속도 차이가 큽니다. 일정한 템포를 유지하세요.' },
-  ];
-
-  const selectedErrors = errorPool
-    .sort(() => Math.random() - 0.5)
-    .slice(0, 1 + Math.floor(Math.random() * 2))
-    .map((e, i) => ({
-      ...e,
-      timestamp: Math.floor((i + 1) * (duration / (errorPool.length + 1))),
-    }));
-
-  const muscleMap: Record<string, MuscleActivation[]> = {
-    squat: [
-      { muscle: '대퇴사두근', estimatedLoad: 75 + Math.floor(Math.random() * 15) },
-      { muscle: '둔근', estimatedLoad: 65 + Math.floor(Math.random() * 15) },
-      { muscle: '햄스트링', estimatedLoad: 45 + Math.floor(Math.random() * 15) },
-      { muscle: '코어', estimatedLoad: 30 + Math.floor(Math.random() * 15) },
-    ],
-    deadlift: [
-      { muscle: '척추기립근', estimatedLoad: 80 + Math.floor(Math.random() * 15) },
-      { muscle: '둔근', estimatedLoad: 70 + Math.floor(Math.random() * 15) },
-      { muscle: '햄스트링', estimatedLoad: 60 + Math.floor(Math.random() * 15) },
-      { muscle: '코어', estimatedLoad: 55 + Math.floor(Math.random() * 15) },
-    ],
-    bench_press: [
-      { muscle: '대흉근', estimatedLoad: 80 + Math.floor(Math.random() * 15) },
-      { muscle: '전면삼각근', estimatedLoad: 55 + Math.floor(Math.random() * 15) },
-      { muscle: '삼두근', estimatedLoad: 50 + Math.floor(Math.random() * 15) },
-    ],
-  };
-
-  const insights = [
-    formScore >= 80 ? '전반적으로 좋은 폼을 유지하고 있습니다.' : '폼 교정이 필요한 부분이 있습니다.',
-    `${reps}회 반복 중 ${Math.max(1, Math.floor(reps * 0.3))}회에서 개선 포인트가 발견되었습니다.`,
-    symmetryScore >= 85 ? '좌우 균형이 양호합니다.' : '좌우 비대칭이 감지되었습니다. 약한 쪽을 보강하세요.',
-    romEstimate >= 80 ? '가동범위를 충분히 활용하고 있습니다.' : '가동범위를 더 넓게 사용해보세요.',
-  ];
-
-  const improvements = [
-    selectedErrors[0]?.label ? `${selectedErrors[0].label} 교정에 집중하세요` : '현재 폼을 유지하세요',
-    romEstimate < 80 ? '가동범위를 10% 더 늘리는 것을 목표로 하세요' : '현재 ROM을 유지하세요',
-    '다음 세션에서 템포를 더 일정하게 유지해보세요',
-  ];
-
-  return {
-    exerciseId,
-    exerciseName,
-    videoUri,
-    duration,
-    overallFormScore: formScore,
-    detectedReps: reps,
-    errors: selectedErrors,
-    insights,
-    muscleActivation: muscleMap[exerciseId] || muscleMap.squat,
-    romEstimate,
-    symmetryScore,
-    tempoAnalysis: { avgTempo: 2.5 + Math.random() * 2, consistency: 70 + Math.floor(Math.random() * 25) },
-    improvements,
-  };
-}
 
 function AnalysisCard({ analysis, onPress }: { analysis: VideoAnalysis; onPress: () => void }) {
   const isAnalyzing = analysis.status === 'analyzing';
@@ -340,20 +266,18 @@ export default function AnalysisScreen() {
     } catch (e) {
       console.error('Video pick error:', e);
       setShowPicker(false);
-      simulateDemoAnalysis();
     }
   }, [selectedExercise]);
 
-  const simulateDemoAnalysis = useCallback(() => {
-    const exId = selectedExercise || 'squat';
-    const exName = EXERCISE_OPTIONS.find(e => e.id === exId)?.nameKo || '운동';
-    startAnalysis('demo://video', 30, exId, exName);
-  }, [selectedExercise]);
-
-  const startAnalysis = useCallback((videoUri: string, duration: number, overrideExId?: string, overrideExName?: string) => {
+  const startAnalysis = useCallback(async (videoUri: string, duration: number, overrideExId?: string, overrideExName?: string) => {
     const exId = overrideExId || selectedExercise || 'squat';
     const exName = overrideExName || EXERCISE_OPTIONS.find(e => e.id === exId)?.nameKo || '운동';
     const id = Date.now().toString() + Math.random().toString(36).substr(2, 9);
+
+    // Find matching exercise template for real analysis
+    const template = exercises.find(t => t.id === exId);
+    // Find reference video for comparison
+    const refVideo = referenceVideos.find(r => r.exerciseId === exId && r.isDefault && r.processingStatus === 'ready');
 
     const analysis: VideoAnalysis = {
       id,
@@ -377,26 +301,129 @@ export default function AnalysisScreen() {
 
     addVideoAnalysis(analysis);
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-
-    let progress = 0;
-    const interval = setInterval(() => {
-      progress += 0.08 + Math.random() * 0.06;
-      if (progress >= 1) {
-        clearInterval(interval);
-        const results = generateSimulatedAnalysis(exId, exName, videoUri, duration);
-        updateVideoAnalysis(id, {
-          ...results,
-          status: 'complete',
-          analysisProgress: 1,
-        });
-        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      } else {
-        updateVideoAnalysis(id, { analysisProgress: progress });
-      }
-    }, 500);
-
     setSelectedExercise(null);
-  }, [selectedExercise, addVideoAnalysis, updateVideoAnalysis]);
+
+    try {
+      // Step 1: Extract keypoints from user video (real progress)
+      const userFrames = await extractKeypointsFromVideo(
+        videoUri,
+        duration,
+        detectFromBase64,
+        (progress) => updateVideoAnalysis(id, { analysisProgress: progress * 0.8 }),
+      );
+
+      if (userFrames.length < 2) {
+        updateVideoAnalysis(id, { status: 'failed', analysisProgress: 1 });
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+        return;
+      }
+
+      updateVideoAnalysis(id, { analysisProgress: 0.85 });
+
+      // Step 2: Compare against reference if available
+      let formScore = 0;
+      let comparisonInsights: string[] = [];
+
+      if (refVideo && refVideo.keypointFrames.length >= 2) {
+        const comparison = compareSequences(refVideo.keypointFrames, userFrames);
+        if (comparison) {
+          formScore = comparison.totalScore;
+          comparisonInsights.push(
+            `3축 비교 결과: 각도 ${comparison.angleScore}점 / 좌표 ${comparison.coordScore}점 / 흐름 ${comparison.flowScore}점`,
+          );
+          comparisonInsights.push(`등급: ${comparison.grade} (${comparison.gradeKo})`);
+        }
+      }
+
+      // Step 3: Compute per-frame metrics (ROM, symmetry)
+      let totalRom = 0;
+      let totalSym = 0;
+      for (const frame of userFrames) {
+        if (template) {
+          totalRom += computeROMPercent(frame.keypoints, template);
+        }
+        totalSym += computeSymmetryScore(frame.keypoints);
+      }
+      const romEstimate = template ? Math.round(totalRom / userFrames.length) : 50;
+      const symmetryScore = Math.round(totalSym / userFrames.length);
+
+      // Step 4: Detect errors across frames, deduplicate
+      const errorMap = new Map<string, { label: string; severity: 'warning' | 'danger'; description: string; count: number }>();
+      if (template) {
+        for (let i = 0; i < userFrames.length; i++) {
+          const frameErrors = detectFormErrors(userFrames[i].keypoints, template);
+          for (const err of frameErrors) {
+            const existing = errorMap.get(err.id);
+            if (existing) {
+              existing.count++;
+            } else {
+              errorMap.set(err.id, { label: err.label, severity: err.severity, description: err.cueKo, count: 1 });
+            }
+          }
+        }
+      }
+      const errors = Array.from(errorMap.values())
+        .sort((a, b) => b.count - a.count)
+        .slice(0, 4)
+        .map((e, i) => ({
+          label: e.label,
+          severity: e.severity,
+          description: e.description,
+          timestamp: Math.floor((i + 1) * (duration / (errorMap.size + 1))),
+        }));
+
+      updateVideoAnalysis(id, { analysisProgress: 0.9 });
+
+      // Step 5: Estimate reps from Y-movement cycles
+      const detectedReps = estimateRepsFromFrames(userFrames);
+
+      // Step 6: Tempo analysis from frame timestamps
+      const frameTimestamps = userFrames.map(f => f.timestamp * 1000); // seconds → ms
+      const tempoAnalysis = computeTempo(frameTimestamps);
+
+      // Step 7: Muscle activation from template
+      const muscleActivation = getMuscleActivation(template);
+
+      // Step 8: Form score — use comparison if available, otherwise heuristic
+      if (formScore === 0) {
+        formScore = Math.round(romEstimate * 0.4 + symmetryScore * 0.4 + Math.min(100, detectedReps * 5) * 0.2);
+      }
+
+      // Step 9: Generate insights from real scores
+      const insights: string[] = [
+        ...comparisonInsights,
+        formScore >= 80 ? '전반적으로 좋은 폼을 유지하고 있습니다.' : '폼 교정이 필요한 부분이 있습니다.',
+        symmetryScore >= 85 ? '좌우 균형이 양호합니다.' : '좌우 비대칭이 감지되었습니다. 약한 쪽을 보강하세요.',
+        romEstimate >= 80 ? '가동범위를 충분히 활용하고 있습니다.' : '가동범위를 더 넓게 사용해보세요.',
+      ];
+
+      const improvements: string[] = [];
+      if (errors.length > 0) improvements.push(`${errors[0].label} 교정에 집중하세요`);
+      if (romEstimate < 80) improvements.push('가동범위를 10% 더 늘리는 것을 목표로 하세요');
+      if (tempoAnalysis.consistency < 80) improvements.push('반복 간 템포를 더 일정하게 유지하세요');
+      if (improvements.length === 0) improvements.push('현재 폼을 유지하세요');
+
+      // Step 10: Complete
+      updateVideoAnalysis(id, {
+        overallFormScore: formScore,
+        detectedReps,
+        errors,
+        insights,
+        muscleActivation,
+        romEstimate,
+        symmetryScore,
+        tempoAnalysis,
+        improvements,
+        status: 'complete',
+        analysisProgress: 1,
+      });
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    } catch (e) {
+      console.error('Analysis failed:', e);
+      updateVideoAnalysis(id, { status: 'failed', analysisProgress: 1 });
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+    }
+  }, [selectedExercise, exercises, referenceVideos, addVideoAnalysis, updateVideoAnalysis, detectFromBase64]);
 
   const completedAnalyses = videoAnalyses.filter(a => a.status === 'complete');
   const analyzingCount = videoAnalyses.filter(a => a.status === 'analyzing').length;
@@ -471,13 +498,6 @@ export default function AnalysisScreen() {
                 <Text style={styles.sourceBtnText}>갤러리</Text>
               </Pressable>
 
-              <Pressable
-                onPress={simulateDemoAnalysis}
-                style={({ pressed }) => [styles.sourceBtn, pressed && { opacity: 0.8 }]}
-              >
-                <MaterialCommunityIcons name="test-tube" size={28} color={Colors.info} />
-                <Text style={styles.sourceBtnText}>데모 분석</Text>
-              </Pressable>
             </View>
 
             <Pressable onPress={() => setShowPicker(false)} style={styles.cancelBtn}>

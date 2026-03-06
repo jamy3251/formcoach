@@ -32,6 +32,15 @@ import { FormFeedbackBanner } from '@/components/FormFeedbackBanner';
 import { ProgressRing } from '@/components/ProgressRing';
 import { usePoseDetection, type DetectedKeypoint } from '@/hooks/usePoseDetection';
 import { compareToReference, generateComparisonFeedback } from '@/utils/poseComparison';
+import {
+  detectMovementPhase,
+  computeROMPercent,
+  computeSymmetryScore,
+  computeTempo,
+  getMuscleActivation,
+  detectFormErrors,
+  type FormError,
+} from '@/utils/realTimeAnalysis';
 
 // ─── Cue pools ────────────────────────────────────────────────────────────────
 
@@ -430,6 +439,12 @@ export default function ProgramSessionScreen() {
   const prevAvgYRef = useRef<number | null>(null);
   const repCooldownRef = useRef(false);
 
+  // Real-time analysis tracking refs
+  const repTimestampsRef = useRef<number[]>([]);
+  const symmetryAccRef = useRef<number[]>([]);
+  const phaseIndexRef = useRef<number>(0);
+  const repErrorsRef = useRef<FormError[][]>([]);
+
   // Camera permission + pose detection
   const [cameraPermission, requestCameraPermission] = useCameraPermissions();
   const { isModelLoaded, detectFromBase64 } = usePoseDetection();
@@ -557,6 +572,8 @@ export default function ProgramSessionScreen() {
           if (kps && isMountedRef.current) {
             setLiveKeypoints(kps);
             liveKeypointsRef.current = kps;
+            // Collect real symmetry data per frame
+            symmetryAccRef.current.push(computeSymmetryScore(kps));
             // Pose-based rep detection: track vertical movement of hips/shoulders
             detectRepFromKeypoints(kps);
           }
@@ -601,10 +618,13 @@ export default function ProgramSessionScreen() {
           );
 
           if (refVideo && refVideo.keypointFrames.length > 0) {
+            // PRD: 3축 비교 (각도 40% + 좌표 60%, 단일 프레임)
             const comparison = compareToReference(currentKps, refVideo.keypointFrames);
             if (comparison) {
               const feedback = generateComparisonFeedback(comparison.score);
-              setCurrentCue({ message: feedback.message, severity: feedback.severity });
+              // 등급 정보 포함 메시지
+              const gradeMsg = `[${comparison.grade}] ${feedback.message}`;
+              setCurrentCue({ message: gradeMsg, severity: feedback.severity });
               setFormScore(prev => Math.round(prev * 0.75 + comparison.score * 0.25));
               if (feedback.severity === 'danger') {
                 Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
@@ -684,22 +704,50 @@ export default function ProgramSessionScreen() {
     }
   }, [phase]);
 
-  const generateRepFeedback = (repNum: number) => {
-    const phases = ['하강', '하단', '상승', '상단'];
-    const newPhase = phases[repNum % phases.length];
-    movementPhaseRef.current = newPhase;
-    setMovementPhase(newPhase);
+  // Aggregate most frequent errors across all reps
+  const aggregateTopErrors = (allErrors: FormError[][]): { label: string; count: number }[] => {
+    const counts = new Map<string, { label: string; count: number }>();
+    for (const repErrs of allErrors) {
+      for (const err of repErrs) {
+        const existing = counts.get(err.id);
+        if (existing) {
+          existing.count++;
+        } else {
+          counts.set(err.id, { label: err.label, count: 1 });
+        }
+      }
+    }
+    return Array.from(counts.values()).sort((a, b) => b.count - a.count).slice(0, 3);
+  };
 
-    // Try to get a real score from reference comparison or pose analysis
-    let score = 0;
+  const generateRepFeedback = (repNum: number) => {
     const currentKps = liveKeypointsRef.current;
     const visibleCount = currentKps?.filter(k => k.score > 0.3).length ?? 0;
 
+    // Match exercise to template for real analysis
+    const matchedTemplate = currentExercise ? exerciseTemplates.find(t =>
+      t.name.toLowerCase().includes(currentExercise.name.toLowerCase().split(' ')[0]) ||
+      currentExercise.name.toLowerCase().includes(t.name.toLowerCase().split(' ')[0]),
+    ) : undefined;
+
+    // Real phase detection from joint angles
+    let newPhase: string;
+    if (visibleCount >= 7 && currentKps && matchedTemplate) {
+      const phaseResult = detectMovementPhase(currentKps, matchedTemplate, phaseIndexRef.current);
+      phaseIndexRef.current = phaseResult.phaseIndex;
+      newPhase = phaseResult.phaseName;
+    } else {
+      newPhase = matchedTemplate?.phases?.[0] || '준비';
+    }
+    movementPhaseRef.current = newPhase;
+    setMovementPhase(newPhase);
+
+    // Record rep timestamp for tempo analysis
+    repTimestampsRef.current.push(Date.now());
+
+    // Try to get a real score from reference comparison or pose analysis
+    let score = 0;
     if (visibleCount >= 7 && currentKps && currentExercise) {
-      const matchedTemplate = exerciseTemplates.find(t =>
-        t.name.toLowerCase().includes(currentExercise.name.toLowerCase().split(' ')[0]) ||
-        currentExercise.name.toLowerCase().includes(t.name.toLowerCase().split(' ')[0]),
-      );
       const refVideo = getDefaultReferenceForExercise(
         matchedTemplate?.id || currentExercise.name.toLowerCase().replace(/\s+/g, '_')
       );
@@ -732,18 +780,34 @@ export default function ProgramSessionScreen() {
     setFormScore(prev => Math.round((prev * 0.8) + (score * 0.2)));
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
 
-    const muscleLoad: MuscleActivation[] = [
-      { muscle: '주동근', estimatedLoad: 60 + Math.floor(Math.random() * 30) },
-      { muscle: '보조근', estimatedLoad: 30 + Math.floor(Math.random() * 30) },
-    ];
+    // Real muscle activation from template
+    const muscleLoad = getMuscleActivation(matchedTemplate);
+
+    // Real ROM from joint angles
+    const romPercent = (visibleCount >= 7 && currentKps && matchedTemplate)
+      ? computeROMPercent(currentKps, matchedTemplate)
+      : 50;
+
+    // Real tempo from timestamps
+    const tempoResult = computeTempo(repTimestampsRef.current);
+
+    // Real error detection from joint angle bounds
+    const repErrors: string[] = [];
+    if (visibleCount >= 7 && currentKps && matchedTemplate) {
+      const detected = detectFormErrors(currentKps, matchedTemplate);
+      for (const err of detected) repErrors.push(err.id);
+      repErrorsRef.current.push(detected);
+    } else if (score < 65) {
+      repErrors.push('low_score');
+    }
 
     const repData: RepData = {
       repNumber: repNum,
       formScore: score,
-      romPercent: 75 + Math.floor(Math.random() * 25),
-      tempoSeconds: 3 + (Math.random() * 1.5 - 0.75),
+      romPercent,
+      tempoSeconds: tempoResult.avgTempo || (matchedTemplate?.repDuration ?? 3),
       phase: newPhase,
-      errors: score < 65 ? ['폼 보정 필요'] : [],
+      errors: repErrors,
       timestamp: Date.now(),
       muscleLoad,
     };
@@ -811,16 +875,15 @@ export default function ProgramSessionScreen() {
       overallFormScore: avgScore,
       totalReps: allRepData.length,
       duration: exDuration,
-      topErrors: [],
+      topErrors: aggregateTopErrors(repErrorsRef.current),
       romTrend: allRepData.map(r => r.romPercent),
-      symmetryScore: 82 + Math.floor(Math.random() * 15),
-      tempoConsistency: 78 + Math.floor(Math.random() * 20),
+      symmetryScore: symmetryAccRef.current.length > 0
+        ? Math.round(symmetryAccRef.current.reduce((a, b) => a + b, 0) / symmetryAccRef.current.length)
+        : 85,
+      tempoConsistency: computeTempo(repTimestampsRef.current).consistency,
       topImprovement: avgScore >= 85 ? '전체적으로 우수한 폼' : '가동범위 개선',
       nextMission: avgScore >= 85 ? '깊이 5% 더 도전하기' : '템포 일정하게 유지하기',
-      avgMuscleActivation: [
-        { muscle: '주동근', estimatedLoad: 70 + Math.floor(Math.random() * 20) },
-        { muscle: '보조근', estimatedLoad: 40 + Math.floor(Math.random() * 20) },
-      ],
+      avgMuscleActivation: getMuscleActivation(matchedTemplate),
     };
     addSession(session);
     setCompletedExResults(prev => [...prev, result]);
@@ -855,6 +918,10 @@ export default function ProgramSessionScreen() {
     repPhaseRef.current = 'none';
     prevAvgYRef.current = null;
     repCooldownRef.current = false;
+    repTimestampsRef.current = [];
+    symmetryAccRef.current = [];
+    phaseIndexRef.current = 0;
+    repErrorsRef.current = [];
     exStartTimeRef.current = Date.now();
   };
 
