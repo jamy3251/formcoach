@@ -1,10 +1,24 @@
+/**
+ * extractVideoKeypoints.ts
+ *
+ * PRD 기반 영상 → 포즈 프레임 추출 파이프라인
+ * - 10fps 간격 (100ms) 프레임 추출
+ * - Web: Canvas 전처리 (업스케일 + 대비 증폭) 적용
+ * - Native: 네이티브 모듈에서 전처리 수행
+ * - inFrameLikelihood < 0.3 랜드마크 필터링
+ */
+
 import { Platform } from 'react-native';
 import type { KeypointFrame } from '@/context/FitnessContext';
+import { enhanceImageForDetection } from './imagePreprocessing';
 
 type DetectFn = (base64: string, width: number, height: number) => Promise<{ name: string; x: number; y: number; score: number }[] | null>;
 
-const SAMPLE_INTERVAL = 0.5; // seconds between samples
-const MAX_FRAMES = 120; // cap at 60 seconds of video
+// PRD: 100ms 간격 (10fps) — 동작 흐름 분석에 충분한 밀도
+const SAMPLE_INTERVAL = 0.1; // seconds between samples
+const MAX_FRAMES = 600;      // cap at 60 seconds of video (600 frames at 10fps)
+const MIN_KEYPOINTS = 5;     // 최소 5개 키포인트 필요
+const MIN_CONFIDENCE = 0.3;
 
 export async function extractKeypointsFromVideo(
   videoUri: string,
@@ -47,13 +61,16 @@ export async function extractKeypointsFromVideo(
         });
 
         ctx.drawImage(video, 0, 0);
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.5);
-        const base64 = dataUrl.split(',')[1];
-        if (!base64) continue;
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.7); // 품질 향상 (0.5 → 0.7)
+        const rawBase64 = dataUrl.split(',')[1];
+        if (!rawBase64) continue;
 
         try {
-          const kps = await detectFromBase64(base64, canvas.width, canvas.height);
-          if (kps && kps.filter(kp => kp.score > 0.3).length >= 5) {
+          // PRD 3.3: Web 전처리 (업스케일 + 대비 증폭)
+          const enhanced = await enhanceImageForDetection(rawBase64, canvas.width, canvas.height);
+
+          const kps = await detectFromBase64(enhanced.base64, enhanced.width, enhanced.height);
+          if (kps && kps.filter(kp => kp.score > MIN_CONFIDENCE).length >= MIN_KEYPOINTS) {
             frames.push({ timestamp, keypoints: kps });
           }
         } catch { /* skip frame */ }
@@ -66,7 +83,7 @@ export async function extractKeypointsFromVideo(
       if (__DEV__) console.error('Web video extraction failed:', e);
     }
   } else {
-    // Native: use dynamic imports for expo-video-thumbnails and expo-file-system
+    // Native: 네이티브 모듈에서 전처리 수행 (MLKitPoseModule.kt / MLKitPoseModule.swift)
     try {
       // eslint-disable-next-line @typescript-eslint/no-var-requires
       const VideoThumbnails = require('expo-video-thumbnails') as {
@@ -83,15 +100,16 @@ export async function extractKeypointsFromVideo(
         try {
           const thumb = await VideoThumbnails.getThumbnailAsync(videoUri, {
             time: timestamp * 1000,
-            quality: 0.5,
+            quality: 0.7, // 품질 향상 (0.5 → 0.7)
           });
 
           const base64 = await FileSystem.readAsStringAsync(thumb.uri, {
             encoding: FileSystem.EncodingType.Base64,
           });
 
+          // 네이티브 모듈이 내부에서 전처리 수행
           const kps = await detectFromBase64(base64, thumb.width, thumb.height);
-          if (kps && kps.filter(kp => kp.score > 0.3).length >= 5) {
+          if (kps && kps.filter(kp => kp.score > MIN_CONFIDENCE).length >= MIN_KEYPOINTS) {
             frames.push({ timestamp, keypoints: kps });
           }
         } catch { /* skip frame */ }

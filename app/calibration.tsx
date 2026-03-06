@@ -18,13 +18,20 @@ import { CameraView, useCameraPermissions } from 'expo-camera';
 import { Colors } from '@/constants/colors';
 import { useFitness, CalibrationData } from '@/context/FitnessContext';
 import { usePoseDetection, type DetectedKeypoint } from '@/hooks/usePoseDetection';
+import {
+  euclideanDist,
+  angleBetween,
+  validateCalibrationKeypoints,
+  frameQualityScore,
+  COCO,
+} from '@/utils/poseNormalization';
 
 const { width: SCREEN_W } = Dimensions.get('window');
 
-// ─── Pure math helpers (component-external) ───────────────────────────────────
+// ─── Pure math helpers (PRD 기반 poseNormalization 사용) ──────────────────────
 
 function dist(a: { x: number; y: number }, b: { x: number; y: number }): number {
-  return Math.sqrt((a.x - b.x) ** 2 + (a.y - b.y) ** 2);
+  return euclideanDist(a, b);
 }
 
 function angleBetweenPoints(
@@ -32,14 +39,7 @@ function angleBetweenPoints(
   vertex: { x: number; y: number },
   c: { x: number; y: number },
 ): number {
-  const abx = a.x - vertex.x;
-  const aby = a.y - vertex.y;
-  const cbx = c.x - vertex.x;
-  const cby = c.y - vertex.y;
-  const dot = abx * cbx + aby * cby;
-  const mag = Math.sqrt(abx ** 2 + aby ** 2) * Math.sqrt(cbx ** 2 + cby ** 2);
-  if (mag < 1e-10) return 0;
-  return (Math.acos(Math.max(-1, Math.min(1, dot / mag))) * 180) / Math.PI;
+  return angleBetween(a, vertex, c);
 }
 
 // ─── Step definitions ─────────────────────────────────────────────────────────
@@ -117,6 +117,12 @@ interface CalibrationMeasurements {
   squatConsistency?: number;
   shoulderFlexion?: number;
   hipFlexion?: number;
+  /** PRD: 어깨 너비 (정규화 좌표 0~1 기준) */
+  shoulderWidth?: number;
+  /** PRD: 상하체 비율 */
+  bodyRatio?: number;
+  /** 프레임별 평균 신뢰도 */
+  avgConfidence?: number;
 }
 
 // COCO 17 keypoint connection pairs (MoveNet)
@@ -245,6 +251,11 @@ export default function CalibrationScreen() {
   const [stepFailed, setStepFailed] = useState(false);
   const [bestKeypoints, setBestKeypoints] = useState<DetectedKeypoint[] | null>(null);
   const [skippedSteps, setSkippedSteps] = useState<number[]>([]);
+  // PRD: 다중 프레임 수집 — 측정 기간 동안 수집된 모든 유효 프레임
+  const collectedFramesRef = useRef<DetectedKeypoint[][]>([]);
+  const [validationMessage, setValidationMessage] = useState<string>('');
+  // 동시 캡처 방지 가드
+  const isCapturingRef = useRef(false);
   const webTopInset = Platform.OS === 'web' ? 67 : 0;
   const topPad = Math.max(insets.top, webTopInset);
 
@@ -303,53 +314,97 @@ export default function CalibrationScreen() {
   // ── Measurement generation ────────────────────────────────────────────────
 
   const generateStepMeasurement = (stepIndex: number, kps: DetectedKeypoint[] | null): { label: string; value: number; unit: string }[] | null => {
+    // PRD: 단계별 유효성 검증 — 필수 키포인트 확인
+    if (!kps) return null;
+    const validation = validateCalibrationKeypoints(kps, stepIndex);
+    if (!validation.valid) return null;
+
     const kp = (idx: number) => {
       const k = kps?.[idx];
       return k && k.score > 0.3 ? { x: k.x, y: k.y } : null;
     };
 
+    // PRD: 다중 프레임 데이터가 있으면 중간값 사용으로 안정성 향상
+    const frames = collectedFramesRef.current;
+    const useMedian = frames.length >= 3;
+
+    // 특정 키포인트의 중간값 좌표 반환 (다중 프레임 안정화)
+    const medianKp = (idx: number): { x: number; y: number } | null => {
+      if (!useMedian) return kp(idx);
+      const validFrames = frames
+        .map(f => f[idx])
+        .filter(k => k && k.score > 0.3);
+      if (validFrames.length < 2) return kp(idx);
+      const xs = validFrames.map(k => k.x).sort((a, b) => a - b);
+      const ys = validFrames.map(k => k.y).sort((a, b) => a - b);
+      const mid = Math.floor(xs.length / 2);
+      return { x: xs[mid], y: ys[mid] };
+    };
+
     switch (stepIndex) {
       case 0: {
-        const nose = kp(0);
-        const lAnkle = kp(15);
-        const rAnkle = kp(16);
+        const nose = medianKp(COCO.NOSE);
+        const lAnkle = medianKp(COCO.LEFT_ANKLE);
+        const rAnkle = medianKp(COCO.RIGHT_ANKLE);
         if (!nose || !lAnkle || !rAnkle) return null;
         const ankleY = (lAnkle.y + rAnkle.y) / 2;
         const spanRatio = ankleY - nose.y;
         let h = Math.round(spanRatio * 200 * 1.08);
         h = Math.max(150, Math.min(210, h));
-        const lSh = kp(5); const rSh = kp(6);
-        const lHp = kp(11); const rHp = kp(12);
+        const lSh = medianKp(COCO.LEFT_SHOULDER);
+        const rSh = medianKp(COCO.RIGHT_SHOULDER);
+        const lHp = medianKp(COCO.LEFT_HIP);
+        const rHp = medianKp(COCO.RIGHT_HIP);
         let ratioVal = 97;
+        let shoulderW = 0.25; // 기본값
         if (lSh && rSh && lHp && rHp) {
           const torso = ((lSh.y + rSh.y) / 2 - nose.y);
           const legs = (ankleY - (lHp.y + rHp.y) / 2);
           ratioVal = torso > 0 && legs > 0 ? Math.round((legs / (torso + legs)) * 100) : 97;
+          // PRD: 어깨 너비 저장 (정규화 좌표 기준)
+          shoulderW = dist(lSh, rSh);
         }
-        setAllMeasurements((prev: CalibrationMeasurements) => ({ ...prev, height: h }));
+        setAllMeasurements((prev: CalibrationMeasurements) => ({
+          ...prev,
+          height: h,
+          shoulderWidth: shoulderW,
+          bodyRatio: ratioVal,
+          avgConfidence: validation.confidenceScore,
+        }));
         return [
           { label: '추정 키', value: h, unit: 'cm' },
           { label: '상하체 비율', value: ratioVal, unit: '%' },
         ];
       }
       case 1: {
-        const lWrist = kp(9); const rWrist = kp(10);
-        const lShoulder = kp(5); const rShoulder = kp(6);
+        const lWrist = medianKp(COCO.LEFT_WRIST);
+        const rWrist = medianKp(COCO.RIGHT_WRIST);
+        const lShoulder = medianKp(COCO.LEFT_SHOULDER);
+        const rShoulder = medianKp(COCO.RIGHT_SHOULDER);
         if (!lWrist || !rWrist || !lShoulder || !rShoulder) return null;
         const shoulderDist = dist(lShoulder, rShoulder);
         const wristDist = dist(lWrist, rWrist);
         let armSpan = Math.round((wristDist / shoulderDist) * 40);
         armSpan = Math.max(140, Math.min(210, armSpan));
         const shoulderW = Math.round(shoulderDist * 100);
-        setAllMeasurements((prev: CalibrationMeasurements) => ({ ...prev, armSpan }));
+        // PRD: 어깨 너비 갱신 (팔 벌리기 자세에서 더 정확)
+        setAllMeasurements((prev: CalibrationMeasurements) => ({
+          ...prev,
+          armSpan,
+          shoulderWidth: shoulderDist,
+        }));
         return [
           { label: '팔 길이', value: armSpan, unit: 'cm' },
           { label: '어깨 너비', value: Math.max(30, Math.min(55, shoulderW)), unit: 'cm' },
         ];
       }
       case 2: {
-        const lHip = kp(11); const lKnee = kp(13); const lAnkleS = kp(15);
-        const rHip = kp(12); const rKnee = kp(14); const rAnkleS = kp(16);
+        const lHip = medianKp(COCO.LEFT_HIP);
+        const lKnee = medianKp(COCO.LEFT_KNEE);
+        const lAnkleS = medianKp(COCO.LEFT_ANKLE);
+        const rHip = medianKp(COCO.RIGHT_HIP);
+        const rKnee = medianKp(COCO.RIGHT_KNEE);
+        const rAnkleS = medianKp(COCO.RIGHT_ANKLE);
         if (!lHip || !lKnee || !lAnkleS || !rHip || !rKnee || !rAnkleS) return null;
         const lAngle = angleBetweenPoints(lHip, lKnee, lAnkleS);
         const rAngle = angleBetweenPoints(rHip, rKnee, rAnkleS);
@@ -363,8 +418,12 @@ export default function CalibrationScreen() {
         ];
       }
       case 3: {
-        const lHip2 = kp(11); const lKnee2 = kp(13); const lAnkle2 = kp(15);
-        const rHip2 = kp(12); const rKnee2 = kp(14); const rAnkle2 = kp(16);
+        const lHip2 = medianKp(COCO.LEFT_HIP);
+        const lKnee2 = medianKp(COCO.LEFT_KNEE);
+        const lAnkle2 = medianKp(COCO.LEFT_ANKLE);
+        const rHip2 = medianKp(COCO.RIGHT_HIP);
+        const rKnee2 = medianKp(COCO.RIGHT_KNEE);
+        const rAnkle2 = medianKp(COCO.RIGHT_ANKLE);
         if (!lHip2 || !lKnee2 || !lAnkle2 || !rHip2 || !rKnee2 || !rAnkle2) return null;
         const lAngle = angleBetweenPoints(lHip2, lKnee2, lAnkle2);
         const rAngle = angleBetweenPoints(rHip2, rKnee2, rAnkle2);
@@ -380,8 +439,12 @@ export default function CalibrationScreen() {
         ];
       }
       case 4: {
-        const lHipS = kp(11); const lShoulderS = kp(5); const lWristS = kp(9);
-        const rHipS = kp(12); const rShoulderS = kp(6); const rWristS = kp(10);
+        const lHipS = medianKp(COCO.LEFT_HIP);
+        const lShoulderS = medianKp(COCO.LEFT_SHOULDER);
+        const lWristS = medianKp(COCO.LEFT_WRIST);
+        const rHipS = medianKp(COCO.RIGHT_HIP);
+        const rShoulderS = medianKp(COCO.RIGHT_SHOULDER);
+        const rWristS = medianKp(COCO.RIGHT_WRIST);
         if (!lHipS || !lShoulderS || !lWristS || !rHipS || !rShoulderS || !rWristS) return null;
         const lAngle = angleBetweenPoints(lHipS, lShoulderS, lWristS);
         const rAngle = angleBetweenPoints(rHipS, rShoulderS, rWristS);
@@ -438,33 +501,56 @@ export default function CalibrationScreen() {
       });
     }, 1000);
 
-    // Frame capture loop — only when model is loaded and camera is ready
+    // PRD: 다중 프레임 수집 + 단계별 유효성 검증
+    collectedFramesRef.current = [];
+    setValidationMessage('');
+    isCapturingRef.current = false;
+
     if (isModelLoaded && cameraRef.current) {
       frameIntervalRef.current = setInterval(() => {
+        // 이전 프레임 처리 중이면 스킵 (메모리 폭발 방지)
+        if (isCapturingRef.current) return;
+        if (!cameraRef.current || !isMountedRef.current) return;
+
+        isCapturingRef.current = true;
         void (async () => {
-          if (!cameraRef.current || !isMountedRef.current) return;
           try {
-            const photo = await cameraRef.current.takePictureAsync({
+            const photo = await cameraRef.current!.takePictureAsync({
               base64: true,
-              quality: 0.2,
+              quality: 0.15, // 메모리 절약: 낮은 품질 (ML Kit은 충분)
               skipProcessing: true,
             });
-            if (!photo?.base64) return;
+            if (!photo?.base64 || !isMountedRef.current) return;
             const kps = await detectFromBase64(photo.base64, photo.width, photo.height);
             if (kps && isMountedRef.current) {
               setLiveKeypoints(kps);
-              const visibleCount = kps.filter(kp => kp.score > 0.3).length;
-              if (visibleCount >= 5) {
+
+              // PRD: 단계별 키포인트 유효성 검증
+              const validation = validateCalibrationKeypoints(kps, currentStep);
+              const quality = frameQualityScore(kps);
+
+              if (validation.valid && quality > 0.3) {
                 setPoseDetected(true);
+                // 유효 프레임 수집
+                collectedFramesRef.current.push(kps);
+
+                // 가장 높은 품질의 프레임을 bestKeypoints로 갱신
                 setBestKeypoints(prev => {
-                  const prevCount = prev?.filter(kp => kp.score > 0.3).length ?? 0;
-                  return visibleCount > prevCount ? kps : prev;
+                  const prevQuality = prev ? frameQualityScore(prev) : 0;
+                  return quality > prevQuality ? kps : prev;
                 });
+                setValidationMessage('');
+              } else if (!validation.valid && validation.missingJoints.length > 0) {
+                setValidationMessage(`감지 안됨: ${validation.missingJoints.slice(0, 2).join(', ')}`);
               }
             }
-          } catch { /* ignore per-frame errors */ }
+          } catch (e) {
+            if (__DEV__) console.warn('[Calibration] Frame capture error:', e);
+          } finally {
+            isCapturingRef.current = false;
+          }
         })();
-      }, 150);
+      }, 350); // 350ms 간격 (~3fps) — 메모리 안전
     }
   };
 
@@ -500,9 +586,14 @@ export default function CalibrationScreen() {
       hipFlexion: allMeasurements.hipFlexion || 0,
       targetSquatROM,
       cameraDistance: 2.5,
+      // PRD: 어깨 너비 (체형 스케일 보정에 사용)
+      shoulderWidth: allMeasurements.shoulderWidth || 0.25,
+      // PRD: 상하체 비율
+      bodyRatio: allMeasurements.bodyRatio || 50,
       calibratedAt: new Date().toISOString(),
       skippedSteps: skippedSteps.length > 0 ? skippedSteps : undefined,
       detectionQuality: hasAllData && skippedSteps.length === 0 ? 'full' : 'partial',
+      avgConfidence: allMeasurements.avgConfidence,
     };
 
     setProfile({
@@ -535,8 +626,16 @@ export default function CalibrationScreen() {
     if (progressRef.current) clearInterval(progressRef.current);
     setMeasureProgress(1);
 
-    // Use bestKeypoints (highest quality frame) or fall back to liveKeypoints
+    // PRD: 다중 프레임 수집 결과 활용
+    // 최고 품질 프레임 사용 (bestKeypoints), fallback으로 liveKeypoints
     const kpsToUse = bestKeypoints || liveKeypoints;
+
+    // PRD: 충분한 유효 프레임이 수집되었는지 확인
+    const collectedCount = collectedFramesRef.current.length;
+    if (__DEV__ && collectedCount > 0) {
+      console.log(`[Calibration] Step ${currentStep}: ${collectedCount} valid frames collected`);
+    }
+
     const results = generateStepMeasurement(currentStep, kpsToUse);
 
     if (results === null) {
@@ -697,7 +796,11 @@ export default function CalibrationScreen() {
                   </View>
                   <View style={styles.detectBadge}>
                     <View style={[styles.detectDot, { backgroundColor: poseDetected ? Colors.formGood : Colors.formWarning }]} />
-                    <Text style={styles.detectText}>{poseDetected ? '포즈 감지됨' : '포즈 감지 중...'}</Text>
+                    <Text style={styles.detectText}>
+                      {poseDetected
+                        ? `포즈 감지됨 (${collectedFramesRef.current.length}프레임)`
+                        : validationMessage || '포즈 감지 중...'}
+                    </Text>
                   </View>
                 </>
               )}

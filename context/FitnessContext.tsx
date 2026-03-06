@@ -10,9 +10,15 @@ export interface CalibrationData {
   hipFlexion: number;
   targetSquatROM: number;
   cameraDistance: number;
+  /** 어깨 너비 (정규화 좌표 기준 0~1) — 체형 스케일 보정에 사용 */
+  shoulderWidth: number;
+  /** 상하체 비율 (0~100) */
+  bodyRatio: number;
   calibratedAt: string;
   skippedSteps?: number[];
   detectionQuality?: 'full' | 'partial';
+  /** 캘리브레이션 프레임별 평균 신뢰도 (0~1) */
+  avgConfidence?: number;
 }
 
 export interface KeypointFrame {

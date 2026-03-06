@@ -129,13 +129,21 @@ export function usePoseDetection(): UsePoseDetectionResult {
     };
   }, [isNative]);
 
+  // 네이티브 모듈 캐싱 (매 호출마다 dynamic import 방지)
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const mlkitModuleRef = useRef<any>(null);
+
   const detectFromBase64 = useCallback(
     async (base64: string, width: number, height: number): Promise<DetectedKeypoint[] | null> => {
       try {
         if (isNative) {
           // ── Native path: Google ML Kit ───────────────────────────────
-          const { MLKitPoseModule } = await import('../modules/mlkit-pose');
-          const landmarks = await MLKitPoseModule.detectPoseFromBase64(base64, width, height);
+          if (!mlkitModuleRef.current) {
+            const mod = await import('../modules/mlkit-pose');
+            mlkitModuleRef.current = mod.MLKitPoseModule;
+          }
+          const MLKit = mlkitModuleRef.current;
+          const landmarks = await MLKit.detectPoseFromBase64(base64, width, height);
           if (!landmarks || landmarks.length === 0) return null;
 
           // Map BlazePose 33 landmarks → COCO 17
@@ -169,7 +177,8 @@ export function usePoseDetection(): UsePoseDetectionResult {
           const poses = await detectorRef.current.estimatePoses(img, { flipHorizontal: true });
           return mapTFPoses(poses as TFPose[], width, height);
         }
-      } catch {
+      } catch (e) {
+        if (__DEV__) console.warn('[usePoseDetection] Detection failed:', e);
         return null;
       }
     },
